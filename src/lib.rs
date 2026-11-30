@@ -50,6 +50,7 @@ pub mod spans;
 pub mod table_spans;
 pub mod toml;
 pub mod vtt;
+mod vtt_blocks;
 
 /// Generated protobuf messages and gRPC stubs for `ai.pipestream.markup.v1`.
 ///

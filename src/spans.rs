@@ -355,6 +355,28 @@ impl Inline {
         (buf, spans)
     }
 
+    /// Take the buffer and its runs verbatim, keeping whitespace-only text.
+    ///
+    /// WebVTT cue text preserves leading, trailing, and standalone whitespace
+    /// lines as written (`docling-core` `#1031`), unlike prose blocks where
+    /// whitespace alone means an empty paragraph.
+    pub fn take_verbatim(&mut self) -> (String, Vec<pb::InlineSpan>) {
+        self.pending_space = false;
+        self.chars = 0;
+        self.open.clear();
+        let _ = std::mem::take(&mut self.visible);
+        let mut spans = std::mem::take(&mut self.spans);
+        let buf = std::mem::take(&mut self.buf);
+        if buf.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        spans.sort_by_key(|span| {
+            let range = span.range.unwrap_or_default();
+            (range.start, u32::MAX - range.end)
+        });
+        (buf, spans)
+    }
+
     /// One finished run. The caller has already decided the range is real
     /// and the mark says something.
     fn finished(start: u32, end: u32, mark: Mark) -> pb::InlineSpan {

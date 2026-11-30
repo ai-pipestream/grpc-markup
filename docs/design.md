@@ -243,16 +243,21 @@ included.
 
 The `WEBVTT` header is mandatory
 (`INVALID_ARGUMENT` without it, empty input included), header title and
-`Key: value` lines land on `MarkupInfo`, `NOTE` / `STYLE` / `REGION` blocks
-are skipped, and each cue becomes one `Cue` event: identifier, timings in
-milliseconds (strict `mm:ss.ttt` grammar, optional hours), first `<v>`
-annotation as `speaker`, payload with its tags removed from the text and
-lines joined with `\n`. A whitespace-only line stays inside the cue unless
-the next cue starts on one of the two lines after it; leading and trailing
-whitespace of the payload is then removed. A cue whose end does not follow
-its start is kept, with the end set to the start plus 1 ms, and warns. Any
-other malformed cue (no timings line, unparseable timestamps, a character
-reference for a line terminator) is skipped with one aggregated
+`Key: value` lines (up to the first empty line or the first line with cue
+timings) land on `MarkupInfo`, `NOTE` / `STYLE` / `REGION` blocks starting
+at the beginning of the body or after an empty line are skipped (ending only
+at an empty line or a line with cue timings), and each cue becomes one `Cue`
+event: identifier kept as written, timings in milliseconds (strict `mm:ss.ttt`
+grammar, optional hours), first `<v>` annotation as `speaker`, payload with
+its tags removed from the text and lines joined with `\n`. Cue text and
+whitespace-only lines inside a cue are kept as written, including leading and
+trailing whitespace-only lines; when the next cue starts right after a
+whitespace-only line without an empty line in between, that line stays in the
+preceding cue and ends it. Cues out of start time order are sorted stably by
+start time and emit `WARNING_CODE_MALFORMED_STRUCTURE`. A cue whose end does
+not follow its start is kept, with the end set to the start plus 1 ms, and
+warns. Any other malformed cue (no timings line, unparseable timestamps, a
+character reference for a line terminator) is skipped with one aggregated
 `WARNING_CODE_MALFORMED_STRUCTURE`, which is WebVTT's own error recovery.
 
 What the tags said survives beside the text rather than being deleted with
