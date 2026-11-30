@@ -392,7 +392,7 @@ welcome back
     let cues = cues(&events);
     assert_eq!(cues.len(), 2);
     assert!(status(&events).warnings.is_empty());
-    assert_eq!(cues[0].text, "hello everyone");
+    assert_eq!(cues[0].text, " \nhello everyone");
     assert_eq!(cues[0].start_ms, 160);
     assert_eq!(cues[0].end_ms, 2_869);
     assert_eq!(cues[1].text, "hello everyone\nwelcome back");
@@ -421,8 +421,8 @@ three
             .collect::<Vec<_>>(),
         vec![Some("1"), Some("2"), None]
     );
-    assert_eq!(found[0].text, "one");
-    assert_eq!(found[1].text, "two");
+    assert_eq!(found[0].text, "one\n ");
+    assert_eq!(found[1].text, "two\n ");
     assert_eq!(found[2].text, "three");
 
     let internal = "\
@@ -504,7 +504,8 @@ WEBVTT - Ruby annotations
     assert_eq!(integrity_errors(folded), Vec::<String>::new());
 }
 
-/// A zero-length cue and a reversed cue both become a 1 ms cue.
+/// A zero-length cue and a reversed cue both become a 1 ms cue, and out-of-order
+/// cues are sorted by start time with a warning.
 #[tokio::test]
 async fn a_cue_shorter_than_one_millisecond_is_extended() {
     let client = client().await;
@@ -523,18 +524,21 @@ normal cue
     let events = parse_ok(&client, document, options(pb::MarkupFormat::Vtt)).await;
     let cues = cues(&events);
     assert_eq!(cues.len(), 3, "neither collapsed cue is dropped");
-    assert_eq!((cues[0].start_ms, cues[0].end_ms), (11_000, 11_001));
-    assert_eq!(cues[0].text, "short cue");
-    assert_eq!((cues[1].start_ms, cues[1].end_ms), (10_000, 10_001));
-    assert_eq!(cues[1].text, "reversed");
+    assert_eq!((cues[0].start_ms, cues[0].end_ms), (10_000, 10_001));
+    assert_eq!(cues[0].text, "reversed");
+    assert_eq!((cues[1].start_ms, cues[1].end_ms), (11_000, 11_001));
+    assert_eq!(cues[1].text, "short cue");
     assert_eq!((cues[2].start_ms, cues[2].end_ms), (12_000, 13_500));
-    let malformed =
-        warning(&events, pb::WarningCode::MalformedStructure).expect("extending a cue warns");
-    assert!(malformed.message.contains("1 ms"));
-    assert_eq!(malformed.count, 2);
+    let extended = status(&events)
+        .warnings
+        .iter()
+        .find(|w| w.message.contains("1 ms"))
+        .expect("extending a cue warns");
+    assert_eq!(extended.count, 2);
 }
 
-/// Tags that are not cue spans are removed. Their text, and the cue, stay.
+/// Tags that are not cue spans are removed. Their text, and the cue, stay;
+/// classes on unknown tags (`<blink.fast>`) never leak onto a run.
 #[tokio::test]
 async fn unknown_tags_strip_and_keep_their_text_and_the_cue() {
     let client = client().await;
@@ -548,7 +552,7 @@ First cue
 <font color=\"#ffff00\">Where are you going?</font>
 
 00:00:05.000 --> 00:00:07.000
-<v Anna><B>Home</B>, I think.</v>
+<v Anna><B>Home</B>, <blink.fast>soon</blink>, I <c.yellow>think</c>.</v>
 
 00:00:07.000 --> 00:00:09.000
 Last cue
@@ -561,7 +565,270 @@ Last cue
     assert_eq!(cues[1].text, "Where are you going?");
     assert!(cues[1].spans.is_empty());
     assert_eq!(cues[2].speaker, "Anna");
-    assert_eq!(cues[2].text, "Home, I think.");
-    assert!(cues[2].spans.is_empty());
+    assert_eq!(cues[2].text, "Home, soon, I think.");
+    assert_eq!(cues[2].spans.len(), 1);
+    assert_eq!(spanned(&cues[2].text, &cues[2].spans[0]), "think");
+    assert_eq!(cues[2].spans[0].style_name.as_deref(), Some("yellow"));
     assert_eq!(cues[3].text, "Last cue");
+}
+
+/// docling-core #1031 (`76afe17`): metadata header lines after `WEBVTT` are
+/// skipped up to the first empty line or the first cue timings line, with no
+/// malformed-cue warning, and cue leading/trailing whitespace is preserved.
+#[tokio::test]
+async fn metadata_header_and_empty_line_rules_match_docling_core_1031() {
+    let client = client().await;
+    let ytdlp = "\
+WEBVTT
+Kind: captions
+Language: en
+
+00:00:00.200 --> 00:00:03.450
+Welcome back to the channel. Today we are looking
+at a simple example.
+
+00:00:03.450 --> 00:00:07.100
+If you extract subtitles using yt-dlp,
+this is the structure you get.
+
+00:00:07.100 --> 00:00:10.520
+Each block has a timestamp and a line of text.
+
+00:00:10.520 --> 00:00:13.000
+ 
+   This cue starts with blank spaces.
+";
+    let with_doc = pb::ParseOptions {
+        format: pb::MarkupFormat::Vtt as i32,
+        emit_document: true,
+        ..pb::ParseOptions::default()
+    };
+    let events = parse_ok(&client, ytdlp, with_doc).await;
+    assert!(status(&events).warnings.is_empty());
+    assert_eq!(info(&events).title, None);
+    assert_eq!(meta_scalar(&info(&events).metadata["kind"]), "captions");
+    assert_eq!(meta_scalar(&info(&events).metadata["language"]), "en");
+    let found = cues(&events);
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[3].text, " \n   This cue starts with blank spaces.");
+    let folded = document(&events).expect("Document requested");
+    assert_eq!(folded.texts.len(), 4);
+    let Some(doc::base_text_item::Item::Text(last_item)) = folded.texts[3].item.as_ref() else {
+        panic!("cues fold as TextItem");
+    };
+    assert_eq!(
+        last_item.base.as_ref().unwrap().text,
+        " \n   This cue starts with blank spaces."
+    );
+    assert!(folded.warnings.is_empty());
+    assert_eq!(integrity_errors(folded), Vec::<String>::new());
+
+    // Header ending right at a cue timings line without an empty line, plus a
+    // whitespace-only header line and a would-be identifier line in the header.
+    for direct in [
+        "WEBVTT\n00:01.000 --> 00:02.000\nhi\n",
+        "WEBVTT\nKind: captions\nLanguage: en\n00:01.000 --> 00:02.000\nhi\n",
+        "WEBVTT\nKind: captions\n \n00:01.000 --> 00:02.000\nhi\n",
+        "WEBVTT\nKind: captions\n \nLanguage: en\n\n00:01.000 --> 00:02.000\nhi\n",
+        "WEBVTT\nKind: captions\n1\n00:01.000 --> 00:02.000\nhi\n",
+    ] {
+        let events = parse_ok(&client, direct, options(pb::MarkupFormat::Vtt)).await;
+        assert!(status(&events).warnings.is_empty(), "{direct:?}");
+        let parsed_cues = cues(&events);
+        assert_eq!(parsed_cues.len(), 1, "{direct:?}");
+        assert_eq!(parsed_cues[0].cue_id, None, "{direct:?}");
+        assert_eq!(parsed_cues[0].text, "hi", "{direct:?}");
+    }
+
+    // Header without any cue.
+    let header_only = parse_ok(
+        &client,
+        "WEBVTT\nKind: captions\nLanguage: en\n",
+        options(pb::MarkupFormat::Vtt),
+    )
+    .await;
+    assert!(cues(&header_only).is_empty());
+    assert!(status(&header_only).warnings.is_empty());
+
+    // NOTE, STYLE, REGION blocks with whitespace-only lines inside, ending at
+    // an empty line or a cue timings line; cue text starting with keywords;
+    // unstripped identifier and non-WebVTT Unicode line boundaries.
+    let blocks_vtt = "\
+WEBVTT
+
+NOTE a
+ 
+still a note
+
+STYLE
+::cue { color: red; }
+ 
+::cue(b) { color: blue; }
+
+REGION
+id:r1
+ 
+width:40%
+00:01.000 --> 00:02.000
+NOTE: buy milk
+and eggs
+
+  id 
+00:03.000 --> 00:04.000
+STYLE guide
+ 
+REGION x
+
+ 
+00:05.000 --> 00:06.000
+first\u{2028}same line\u{000c}same line\u{0085}
+second
+";
+    let events = parse_ok(&client, blocks_vtt, options(pb::MarkupFormat::Vtt)).await;
+    assert!(status(&events).warnings.is_empty());
+    let parsed = cues(&events);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].cue_id, None);
+    assert_eq!(parsed[0].text, "NOTE: buy milk\nand eggs");
+    assert_eq!(parsed[1].cue_id.as_deref(), Some("  id "));
+    assert_eq!(parsed[1].text, "STYLE guide\n \nREGION x");
+    assert_eq!(parsed[2].cue_id, None);
+    assert_eq!(
+        parsed[2].text,
+        "first\u{2028}same line\u{000c}same line\u{0085}\nsecond"
+    );
+}
+
+/// docling-core #1088 (`0599deb`) and #1029 (`5dabd82`): line breaks right
+/// after a span start tag (`<i>\nfoo</i>`, `<rt>\nannotation</rt>`) and right
+/// after a span end tag (`<i>a</i>\nb`) are preserved.
+#[tokio::test]
+async fn line_breaks_after_span_start_and_end_tags_survive() {
+    let client = client().await;
+    let document = "\
+WEBVTT
+
+00:01.000 --> 00:02.000
+<i>
+Previously on the show</i> we met the team.
+
+00:02.000 --> 00:03.000
+<v Ann>
+Hello there</v>
+
+00:03.000 --> 00:04.000
+Text before <b>
+<u>bold and underlined</u> text</b>
+
+00:04.000 --> 00:05.000
+<ruby>base<rt>
+annotation</rt></ruby>
+
+00:05.000 --> 00:06.000
+<i>Previously on the show</i>
+we met the team.
+
+00:06.000 --> 00:07.000
+<ruby>a<rt>b</rt></ruby>
+c
+
+00:07.000 --> 00:08.000
+a</i>
+b
+";
+    let events = parse_ok(&client, document, options(pb::MarkupFormat::Vtt)).await;
+    assert!(status(&events).warnings.is_empty());
+    let found = cues(&events);
+    assert_eq!(found.len(), 7);
+
+    assert_eq!(found[0].text, "\nPreviously on the show we met the team.");
+    assert_eq!(
+        spanned(&found[0].text, &found[0].spans[0]),
+        "\nPreviously on the show"
+    );
+    assert_eq!(styles(&found[0].spans[0]), [pb::SpanStyle::Italic]);
+
+    assert_eq!(found[1].speaker, "Ann");
+    assert_eq!(found[1].text, "\nHello there");
+
+    assert_eq!(found[2].text, "Text before \nbold and underlined text");
+    assert_eq!(
+        spanned(&found[2].text, &found[2].spans[0]),
+        "\nbold and underlined text"
+    );
+    assert_eq!(
+        spanned(&found[2].text, &found[2].spans[1]),
+        "bold and underlined"
+    );
+
+    assert_eq!(found[3].text, "base");
+    assert_eq!(
+        found[3].spans[0].annotation.as_deref(),
+        Some("\nannotation")
+    );
+
+    assert_eq!(found[4].text, "Previously on the show\nwe met the team.");
+    assert_eq!(
+        spanned(&found[4].text, &found[4].spans[0]),
+        "Previously on the show"
+    );
+
+    assert_eq!(found[5].text, "a\nc");
+    assert_eq!(spanned(&found[5].text, &found[5].spans[0]), "a");
+    assert_eq!(found[5].spans[0].annotation.as_deref(), Some("b"));
+
+    assert_eq!(found[6].text, "a\nb");
+}
+
+/// docling-core #1066 (`68084d4`): out-of-order cues are accepted, sorted
+/// stably by start time (preserving file order for equal start times), and
+/// emit a warning instead of failing the parse.
+#[tokio::test]
+async fn out_of_order_cues_sort_by_start_time_and_warn() {
+    let client = client().await;
+    let content = "\
+WEBVTT
+
+intro
+00:00:05.000 --> 00:00:06.000
+Third
+
+00:00:01.000 --> 00:00:02.000
+First
+
+00:00:03.000 --> 00:00:04.000
+Second
+
+00:00:03.000 --> 00:00:03.500
+Second, same start
+";
+    let with_doc = pb::ParseOptions {
+        format: pb::MarkupFormat::Vtt as i32,
+        emit_document: true,
+        ..pb::ParseOptions::default()
+    };
+    let events = parse_ok(&client, content, with_doc).await;
+    let found = cues(&events);
+    assert_eq!(
+        found
+            .iter()
+            .map(|c| (c.cue_id.as_deref(), c.start_ms, c.end_ms, c.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (None, 1_000, 2_000, "First"),
+            (None, 3_000, 4_000, "Second"),
+            (None, 3_000, 3_500, "Second, same start"),
+            (Some("intro"), 5_000, 6_000, "Third"),
+        ]
+    );
+    let warn = warning(&events, pb::WarningCode::MalformedStructure)
+        .expect("reordering cues emits MalformedStructure");
+    assert!(warn.message.contains("start time order"));
+    assert_eq!(warn.count, 1);
+
+    let folded = document(&events).expect("Document requested");
+    assert_eq!(folded.texts.len(), 4);
+    assert_eq!(folded.warnings.len(), 1);
+    assert!(folded.warnings[0].message.contains("start time order"));
+    assert_eq!(integrity_errors(folded), Vec::<String>::new());
 }

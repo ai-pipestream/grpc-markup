@@ -7,13 +7,16 @@
 //!
 //! - The `WEBVTT` signature line is mandatory; a file without it is
 //!   `INVALID_ARGUMENT`. Text after the signature becomes `MarkupInfo.title`,
-//!   and `Key: value` lines in the rest of the header block land in
-//!   `MarkupInfo.metadata`.
-//! - `NOTE`, `STYLE` and `REGION` blocks are skipped: comments and rendering
-//!   rules, not content.
-//! - A cue block is an optional identifier line, a timings line
-//!   (`mm:ss.ttt --> mm:ss.ttt`, hours optional), and payload lines. Timings
-//!   become milliseconds on the `Cue`.
+//!   and `Key: value` lines in the metadata header (up to the first empty
+//!   line or the first line with cue timings) land in `MarkupInfo.metadata`.
+//! - `NOTE`, `STYLE` and `REGION` blocks starting at the beginning of the
+//!   body or after an empty line are skipped, ending only at an empty line
+//!   or where a line with cue timings starts.
+//! - A cue block is an optional identifier line (kept as written), a timings
+//!   line (`mm:ss.ttt --> mm:ss.ttt`, hours optional), and payload lines.
+//!   Timings become milliseconds on the `Cue`. Cues that are not in start
+//!   time order are sorted stably by start time and emit a
+//!   `WARNING_CODE_MALFORMED_STRUCTURE` warning.
 //! - Payload markup is flattened out of the text and described beside it:
 //!   `<b>`, `<i>` and `<u>` leave a style run, the class list of any cue tag
 //!   leaves a named character style, `<lang xx>` leaves the tag on its run,
@@ -24,39 +27,25 @@
 //!   cue span (`<font>`, an upper-case `<B>`) is stripped and its text kept,
 //!   the first `<v Name>` annotation becomes `Cue.speaker`, and a karaoke
 //!   `<00:00:01.000>` timestamp splits the text into `CueTiming` segments.
-//!   Lines join with `\n`. A whitespace-only line stays inside the cue
-//!   unless the next cue starts on one of the two lines after it. Leading
-//!   and trailing whitespace of the payload is removed; the spacing inside
-//!   is kept, so a range indexes the string the consumer was handed.
-//! - Cue text and voice annotations resolve every HTML character reference
-//!   (named, decimal and hexadecimal). A reference that does not resolve
-//!   stays literal. A reference to a line terminator drops the cue with one
-//!   `WARNING_CODE_MALFORMED_STRUCTURE`.
-//! - A cue whose end does not follow its start is kept. The end becomes the
-//!   start plus 1 ms, the shortest duration a WebVTT timestamp can state,
-//!   and the trailer warns. Any other malformed cue follows WebVTT's own
-//!   error recovery: the cue is skipped, the parse continues, and the
-//!   trailer aggregates one `WARNING_CODE_MALFORMED_STRUCTURE` per distinct
-//!   reason.
-//!
-//! Each cue is one text unit whose own timings ride as track provenance and
-//! whose karaoke segments ride as their own timed ranges: a cue that says
-//! when each of its words is sung has stated real coordinates, and the
-//! Document plane has a slot for them.
+//!   Lines join with `\n`. Cue text and whitespace-only lines inside a cue
+//!   are kept as written, including leading and trailing whitespace-only
+//!   lines; only whitespace-only lines before the identifier or timings and
+//!   final line terminators at EOF are ignored.
 
 use std::collections::HashMap;
 
-use crate::parse::{Cue, Emitter, ParseError, scalar};
+use crate::parse::{Cue, Emitter, ParseError};
 use crate::proto::v1 as pb;
 use crate::sniff;
 use crate::spans::{Inline, Mark};
+use crate::vtt_blocks;
 
 /// Map one WebVTT file.
 ///
 /// # Errors
 ///
-/// [`ParseError::Invalid`] when the mandatory `WEBVTT` header is missing —
-/// which includes empty input — and [`ParseError::ConsumerGone`] when the
+/// [`ParseError::Invalid`] when the mandatory `WEBVTT` header is missing
+/// (which includes empty input) and [`ParseError::ConsumerGone`] when the
 /// client stopped reading. Malformed cues are warnings, not errors.
 pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     if !sniff::is_webvtt(text) {
@@ -64,104 +53,55 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
             "not a WebVTT file: the mandatory WEBVTT header line is missing".to_owned(),
         ));
     }
-    // One line-terminator vocabulary: the spec admits CRLF, CR and LF.
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
+    let parsed = vtt_blocks::split_file(text);
+    emitter.info(parsed.title, parsed.metadata)?;
 
-    // The signature line, and the header lines under it up to the first
-    // blank: a title after the magic, `Key: value` pairs below it.
-    let title = lines[0]
-        .strip_prefix("WEBVTT")
-        .map(str::trim)
-        .filter(|rest| !rest.is_empty())
-        .map(|rest| rest.strip_prefix("- ").unwrap_or(rest).to_owned());
-    let mut metadata = HashMap::new();
-    let mut at = 1;
-    while at < lines.len() && !lines[at].trim().is_empty() {
-        if let Some((key, value)) = lines[at].split_once(':') {
-            let key = key.trim();
-            let value = value.trim();
-            if !key.is_empty() && !value.is_empty() && !key.contains(' ') {
-                metadata.insert(key.to_ascii_lowercase(), scalar(value));
-            }
+    let mut cues = Vec::with_capacity(parsed.blocks.len());
+    for block in &parsed.blocks {
+        emitter.cancel().check()?;
+        if let Some(cue) = cue_block(block, emitter) {
+            cues.push(cue);
         }
-        at += 1;
     }
-    emitter.info(title, metadata)?;
-
-    while at < lines.len() {
-        // An empty line always separates blocks. A whitespace-only line
-        // does too when the next cue starts within two lines, and it ends
-        // a NOTE / STYLE / REGION block the same way the removal regex does.
-        while at < lines.len() && is_separator(&lines, at) {
-            at += 1;
-        }
-        if at >= lines.len() {
-            break;
-        }
-        if is_block_keyword(lines[at], "NOTE")
-            || is_block_keyword(lines[at], "STYLE")
-            || is_block_keyword(lines[at], "REGION")
-        {
-            at += 1;
-            while at < lines.len() && !lines[at].trim().is_empty() {
-                at += 1;
-            }
-            continue;
-        }
-        let block_start = at;
-        while at < lines.len() && !is_separator(&lines, at) {
-            at += 1;
-        }
-        cue_block(&lines[block_start..at], emitter)?;
+    if cues
+        .windows(2)
+        .any(|pair| pair[1].start_ms < pair[0].start_ms)
+    {
+        emitter.warn(
+            pb::WarningCode::MalformedStructure,
+            "cues were not in start time order and were sorted by start time",
+        );
+        cues.sort_by_key(|cue| cue.start_ms);
+    }
+    for cue in cues {
+        emitter.cue(cue)?;
     }
     Ok(())
 }
 
-/// A line that ends the block before it.
-///
-/// An empty line always does. A line that holds only whitespace does when
-/// the next cue starts on one of the two lines after it (its timings line,
-/// or the timings line after an identifier). Any other whitespace-only line
-/// is cue text, including the `" "` line a YouTube caption writes at the
-/// start of every payload.
-fn is_separator(lines: &[&str], index: usize) -> bool {
-    let line = lines[index];
-    if line.is_empty() {
-        return true;
-    }
-    if !line.trim().is_empty() {
-        return false;
-    }
-    lines
-        .iter()
-        .skip(index + 1)
-        .take(2)
-        .any(|following| following.contains("-->"))
-}
-
-/// Map one non-blank block: a cue, or a skipped NOTE / STYLE / REGION.
-fn cue_block(block: &[&str], emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
-    let first = block[0];
-    if is_block_keyword(first, "NOTE")
-        || is_block_keyword(first, "STYLE")
-        || is_block_keyword(first, "REGION")
-    {
-        return Ok(());
-    }
+/// Parse one candidate cue block, recording warnings on malformed blocks.
+fn cue_block(block: &[String], emitter: &mut Emitter<'_>) -> Option<Cue> {
+    let first_non_ws = block.iter().position(|line| !line.trim().is_empty())?;
+    let trimmed_head = &block[first_non_ws..];
+    let first = trimmed_head[0].as_str();
 
     // An identifier line is any line before the timings that does not
-    // contain the arrow; the arrow line itself carries the timings.
+    // contain the arrow, kept verbatim; the arrow line itself carries the
+    // timings.
     let (cue_id, timings_line, payload) = if first.contains("-->") {
-        (None, first, &block[1..])
-    } else if block.len() >= 2 && block[1].contains("-->") {
-        (Some(first.trim().to_owned()), block[1], &block[2..])
+        (None, first, &trimmed_head[1..])
+    } else if trimmed_head.len() >= 2 && trimmed_head[1].contains("-->") {
+        (
+            Some(first.to_owned()),
+            trimmed_head[1].as_str(),
+            &trimmed_head[2..],
+        )
     } else {
         emitter.warn(
             pb::WarningCode::MalformedStructure,
             "cue block without a timings line was skipped",
         );
-        return Ok(());
+        return None;
     };
 
     let Some((start_ms, parsed_end)) = timings(timings_line) else {
@@ -169,7 +109,7 @@ fn cue_block(block: &[&str], emitter: &mut Emitter<'_>) -> Result<(), ParseError
             pb::WarningCode::MalformedStructure,
             "cue with unparseable timings was skipped",
         );
-        return Ok(());
+        return None;
     };
     // A WebVTT timestamp stops at milliseconds. A cue whose end does not
     // follow its start (a reversed cue, or a range rounding collapsed)
@@ -177,42 +117,31 @@ fn cue_block(block: &[&str], emitter: &mut Emitter<'_>) -> Result<(), ParseError
     // timestamp can state and keep the cue.
     let end_ms = if parsed_end > start_ms {
         parsed_end
+    } else if let Some(extended) = start_ms.checked_add(1) {
+        emitter.warn(
+            pb::WarningCode::MalformedStructure,
+            "cue whose end does not follow its start was extended to 1 ms",
+        );
+        extended
     } else {
-        match start_ms.checked_add(1) {
-            Some(end_ms) => {
-                emitter.warn(
-                    pb::WarningCode::MalformedStructure,
-                    "cue whose end does not follow its start was extended to 1 ms",
-                );
-                end_ms
-            }
-            None => {
-                emitter.warn(
-                    pb::WarningCode::MalformedStructure,
-                    "cue whose end precedes its start was skipped",
-                );
-                return Ok(());
-            }
-        }
+        emitter.warn(
+            pb::WarningCode::MalformedStructure,
+            "cue whose end precedes its start was skipped",
+        );
+        return None;
     };
 
-    match flatten_payload(cue_id, payload, start_ms, end_ms) {
-        Ok(cue) => emitter.cue(cue),
+    let refs: Vec<&str> = payload.iter().map(String::as_str).collect();
+    match flatten_payload(cue_id, &refs, start_ms, end_ms) {
+        Ok(cue) => Some(cue),
         Err(LineTerminator) => {
             emitter.warn(
                 pb::WarningCode::MalformedStructure,
                 "cue contains a character reference for a line terminator",
             );
-            Ok(())
+            None
         }
     }
-}
-
-/// True when a line opens a keyword block: the keyword alone, or the
-/// keyword followed by whitespace and its own content.
-fn is_block_keyword(line: &str, keyword: &str) -> bool {
-    line.strip_prefix(keyword)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 /// Parse a `start --> end` line into milliseconds, ignoring cue settings
@@ -350,19 +279,6 @@ fn flatten_payload(
     start_ms: u64,
     end_ms: u64,
 ) -> Result<Cue, LineTerminator> {
-    // Leading and trailing whitespace of the payload is not cue text. A
-    // YouTube caption starts every payload with a line holding one space;
-    // that line stays in the block, and this trim is what takes it back off
-    // the text. Whitespace inside the payload, including a whitespace-only
-    // line, stays.
-    let joined = lines.join("\n");
-    let trimmed = joined.trim();
-    let lines: Vec<&str> = if trimmed.is_empty() {
-        Vec::new()
-    } else {
-        trimmed.split('\n').collect()
-    };
-
     let mut inline = Inline::default();
     let mut speaker = None;
     // Open cue spans by tag name, innermost last, so an end tag can find
@@ -377,7 +293,10 @@ fn flatten_payload(
 
     for (position, line) in lines.iter().enumerate() {
         if position > 0 {
-            inline.push_verbatim("\n");
+            match reading.as_mut() {
+                Some(collected) => collected.push('\n'),
+                None => inline.push_verbatim("\n"),
+            }
         }
         let mut rest = *line;
         while let Some(at) = rest.find('<') {
@@ -398,7 +317,7 @@ fn flatten_payload(
                     &mut rubies,
                     &mut reading,
                     name.trim(),
-                )?;
+                );
             } else {
                 open_start(
                     &mut inline,
@@ -413,10 +332,10 @@ fn flatten_payload(
         push_text(&mut inline, &mut reading, rest)?;
     }
     while let Some(tag) = open.pop() {
-        finish_popped(&mut inline, &mut rubies, &mut reading, &tag)?;
+        finish_popped(&mut inline, &mut rubies, &mut reading, &tag);
     }
 
-    let (text, spans) = inline.take();
+    let (text, spans) = inline.take_verbatim();
     let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
     Ok(Cue {
         cue_id,
@@ -582,29 +501,28 @@ fn close_end(
     rubies: &mut Vec<Ruby>,
     reading: &mut Option<String>,
     name: &str,
-) -> Result<(), LineTerminator> {
+) {
     if name == "rt" {
         if let Some(tag) = open.pop_if(|tag| tag.name == "rt") {
-            finish_popped(inline, rubies, reading, &tag)?;
+            finish_popped(inline, rubies, reading, &tag);
         }
-        return Ok(());
+        return;
     }
     if name == "ruby"
         && let Some(tag) = open.pop_if(|tag| tag.name == "rt")
     {
-        finish_popped(inline, rubies, reading, &tag)?;
+        finish_popped(inline, rubies, reading, &tag);
     }
     if !open.holds(name) {
-        return Ok(());
+        return;
     }
     while let Some(tag) = open.pop() {
         let matched = tag.name == name;
-        finish_popped(inline, rubies, reading, &tag)?;
+        finish_popped(inline, rubies, reading, &tag);
         if matched {
-            return Ok(());
+            return;
         }
     }
-    Ok(())
 }
 
 /// Drop one tag that has already been popped off `open`.
@@ -613,33 +531,28 @@ fn finish_popped(
     rubies: &mut Vec<Ruby>,
     reading: &mut Option<String>,
     tag: &OpenTag,
-) -> Result<(), LineTerminator> {
+) {
     if tag.name == "rt" {
-        finish_rt(inline, rubies, reading)?;
+        finish_rt(inline, rubies, reading);
     } else if tag.name == "ruby" {
         rubies.pop();
     }
     if tag.inline {
         inline.close();
     }
-    Ok(())
 }
 
 /// Attach the reading just collected to the ruby base it sits over.
-fn finish_rt(
-    inline: &mut Inline,
-    rubies: &mut [Ruby],
-    reading: &mut Option<String>,
-) -> Result<(), LineTerminator> {
+///
+/// Leading and internal line breaks inside `<rt>` are kept as written
+/// (`docling-core` `#1088`); character references to line terminators were
+/// already refused in [`unescape_cue`].
+fn finish_rt(inline: &mut Inline, rubies: &mut [Ruby], reading: &mut Option<String>) {
     let collected = reading.take().unwrap_or_default();
-    let annotation = collected.trim();
-    if annotation.contains(['\n', '\r']) {
-        return Err(LineTerminator);
-    }
     if let Some(ruby) = rubies.last_mut() {
-        if !annotation.is_empty() {
+        if !collected.is_empty() {
             let mark = Mark {
-                annotation: Some(annotation.to_owned()),
+                annotation: Some(collected),
                 style_name: ruby.classes.clone(),
                 ..Mark::default()
             };
@@ -647,7 +560,6 @@ fn finish_rt(
         }
         ruby.base_start = inline.len();
     }
-    Ok(())
 }
 
 /// Escape cue text the way a WebVTT export writes it.
@@ -940,30 +852,6 @@ mod tests {
     }
 
     #[test]
-    fn keyword_blocks_are_recognized_exactly() {
-        assert!(is_block_keyword("NOTE", "NOTE"));
-        assert!(is_block_keyword("NOTE a comment", "NOTE"));
-        assert!(!is_block_keyword("NOTEBOOK", "NOTE"));
-        assert!(is_block_keyword("STYLE", "STYLE"));
-        assert!(is_block_keyword("REGION", "REGION"));
-    }
-
-    #[test]
-    fn a_whitespace_only_line_separates_cues_only_when_the_next_cue_follows() {
-        let lines = ["one", " ", "world"];
-        assert!(
-            !is_separator(&lines, 1),
-            "a space line with no timings after it is cue text"
-        );
-        let between = ["one", " ", "2", "00:02.000 --> 00:03.000"];
-        assert!(
-            is_separator(&between, 1),
-            "a space line in front of an identifier and timings separates cues"
-        );
-        assert!(is_separator(&["one", ""], 1));
-    }
-
-    #[test]
     fn every_html_character_reference_decodes_and_a_line_terminator_drops_the_cue() {
         let payload = one("It&#39;s raining.");
         assert_eq!(payload.text, "It's raining.");
@@ -1035,16 +923,18 @@ mod tests {
     }
 
     #[test]
-    fn an_internal_whitespace_line_stays_and_a_leading_one_is_trimmed() {
+    fn cue_whitespace_lines_stay_as_written() {
         let payload = flatten_payload(None, &["hello", " ", "world"], 0, 1_000)
             .expect("the payload is a cue");
         assert_eq!(payload.text, "hello\n \nworld");
         let leading = flatten_payload(None, &[" ", "hello everyone"], 0, 1_000)
             .expect("the payload is a cue");
         assert_eq!(
-            leading.text, "hello everyone",
-            "the space line YouTube writes at the start of a payload is not cue text"
+            leading.text, " \nhello everyone",
+            "leading whitespace-only lines stay in cue text as written (#1031)"
         );
+        let standalone = flatten_payload(None, &[" "], 0, 1_000).expect("the payload is a cue");
+        assert_eq!(standalone.text, " ");
     }
 
     #[test]
