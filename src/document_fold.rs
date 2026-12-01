@@ -582,6 +582,7 @@ impl DocumentFold {
             source: vec![self.collector_source()],
             spans: doc_spans(&block.spans),
             admonition_kind: admonition_name(block.admonition).map(str::to_owned),
+            admonition_kind_enum: doc_admonition_kind(block.admonition),
             raw: block.raw.clone(),
             ..doc::TextItemBase::default()
         }
@@ -2551,6 +2552,18 @@ fn admonition_name(kind: i32) -> Option<&'static str> {
     }
 }
 
+/// Maps the markup wire admonition enum to `document.v1.AdmonitionKind`.
+fn doc_admonition_kind(kind: i32) -> Option<i32> {
+    match pb::AdmonitionKind::try_from(kind).ok()? {
+        pb::AdmonitionKind::Unspecified => None,
+        pb::AdmonitionKind::Note => Some(doc::AdmonitionKind::Note as i32),
+        pb::AdmonitionKind::Tip => Some(doc::AdmonitionKind::Tip as i32),
+        pb::AdmonitionKind::Important => Some(doc::AdmonitionKind::Important as i32),
+        pb::AdmonitionKind::Warning => Some(doc::AdmonitionKind::Warning as i32),
+        pb::AdmonitionKind::Caution => Some(doc::AdmonitionKind::Caution as i32),
+    }
+}
+
 /// The shared base of every text variant that has one. `CodeItem` has
 /// none: its base fields are inlined.
 fn text_base(item: &doc::base_text_item::Item) -> Option<&doc::TextItemBase> {
@@ -3628,6 +3641,10 @@ mod tests {
         assert_eq!(
             item.base.as_ref().unwrap().admonition_kind.as_deref(),
             Some("warning")
+        );
+        assert_eq!(
+            item.base.as_ref().unwrap().admonition_kind_enum,
+            Some(doc::AdmonitionKind::Warning as i32)
         );
     }
 

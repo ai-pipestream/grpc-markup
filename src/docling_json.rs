@@ -339,6 +339,8 @@ fn map_text(value: &Value, unmapped: &mut Unmapped) -> Option<doc::BaseTextItem>
 
 /// The base fields every text variant shares.
 fn text_base(obj: &mut Obj<'_, '_>, label_text: &str) -> doc::TextItemBase {
+    let admonition_kind = obj.string("admonition_kind");
+    let admonition_kind_enum = doc_admonition_from_raw(admonition_kind.as_deref());
     doc::TextItemBase {
         self_ref: obj.text("self_ref"),
         parent: obj.get("parent").and_then(map_ref),
@@ -360,7 +362,8 @@ fn text_base(obj: &mut Obj<'_, '_>, label_text: &str) -> doc::TextItemBase {
             .iter()
             .filter_map(|value| map_span(value, obj.unmapped))
             .collect(),
-        admonition_kind: obj.string("admonition_kind"),
+        admonition_kind,
+        admonition_kind_enum,
         raw: obj.string("raw"),
         // Element identity belongs to markup sources that keep it. This
         // fold states none of its own, and ingests what it is handed.
@@ -888,7 +891,10 @@ impl Project<'_, '_> {
                         text: base.text.clone(),
                         hyperlink: base.hyperlink.clone(),
                         spans: wire_spans(&base.spans),
-                        admonition: wire_admonition(base.admonition_kind.as_ref()),
+                        admonition: wire_admonition(
+                            base.admonition_kind_enum,
+                            base.admonition_kind.as_ref(),
+                        ),
                         ..Block::default()
                     },
                     base.children.clone(),
@@ -905,7 +911,10 @@ impl Project<'_, '_> {
                         level: Some(u32::try_from(header.level.max(1)).unwrap_or(1)),
                         hyperlink: base.hyperlink.clone(),
                         spans: wire_spans(&base.spans),
-                        admonition: wire_admonition(base.admonition_kind.as_ref()),
+                        admonition: wire_admonition(
+                            base.admonition_kind_enum,
+                            base.admonition_kind.as_ref(),
+                        ),
                         ..Block::default()
                     },
                     base.children.clone(),
@@ -924,7 +933,10 @@ impl Project<'_, '_> {
                         list_depth: Some(list_depth.max(1)),
                         hyperlink: base.hyperlink.clone(),
                         spans: wire_spans(&base.spans),
-                        admonition: wire_admonition(base.admonition_kind.as_ref()),
+                        admonition: wire_admonition(
+                            base.admonition_kind_enum,
+                            base.admonition_kind.as_ref(),
+                        ),
                         ..Block::default()
                     },
                     base.children.clone(),
@@ -969,7 +981,10 @@ impl Project<'_, '_> {
                         text: base.text.clone(),
                         hyperlink: base.hyperlink.clone(),
                         spans: wire_spans(&base.spans),
-                        admonition: wire_admonition(base.admonition_kind.as_ref()),
+                        admonition: wire_admonition(
+                            base.admonition_kind_enum,
+                            base.admonition_kind.as_ref(),
+                        ),
                         raw: base.raw.clone(),
                         ..Block::default()
                     },
@@ -1144,10 +1159,33 @@ fn wire_reference_kind(kind: Option<i32>) -> pb::ReferenceKind {
     }
 }
 
+/// Maps a raw admonition name from Docling JSON to `document.v1.AdmonitionKind`.
+fn doc_admonition_from_raw(raw: Option<&str>) -> Option<i32> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "info" => Some(doc::AdmonitionKind::Info as i32),
+        "warning" => Some(doc::AdmonitionKind::Warning as i32),
+        "note" => Some(doc::AdmonitionKind::Note as i32),
+        "tip" => Some(doc::AdmonitionKind::Tip as i32),
+        "important" => Some(doc::AdmonitionKind::Important as i32),
+        "caution" => Some(doc::AdmonitionKind::Caution as i32),
+        _ => None,
+    }
+}
+
 /// The callout kind an item declares, as the wire's own enum. A name outside
 /// the vocabulary is not a callout the wire can state.
-fn wire_admonition(kind: Option<&String>) -> Option<pb::AdmonitionKind> {
-    let wanted = format!("ADMONITION_KIND_{}", kind?.to_ascii_uppercase());
+fn wire_admonition(kind_enum: Option<i32>, raw: Option<&String>) -> Option<pb::AdmonitionKind> {
+    if let Some(typed) = kind_enum.and_then(|value| doc::AdmonitionKind::try_from(value).ok()) {
+        return match typed {
+            doc::AdmonitionKind::Note => Some(pb::AdmonitionKind::Note),
+            doc::AdmonitionKind::Tip => Some(pb::AdmonitionKind::Tip),
+            doc::AdmonitionKind::Important => Some(pb::AdmonitionKind::Important),
+            doc::AdmonitionKind::Warning => Some(pb::AdmonitionKind::Warning),
+            doc::AdmonitionKind::Caution => Some(pb::AdmonitionKind::Caution),
+            doc::AdmonitionKind::Info | doc::AdmonitionKind::Unspecified => None,
+        };
+    }
+    let wanted = format!("ADMONITION_KIND_{}", raw?.to_ascii_uppercase());
     (1..=5)
         .filter_map(|value| pb::AdmonitionKind::try_from(value).ok())
         .find(|kind| kind.as_str_name() == wanted)
