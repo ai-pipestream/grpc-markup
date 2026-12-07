@@ -281,8 +281,8 @@ fn flatten_payload(
 ) -> Result<Cue, LineTerminator> {
     let mut inline = Inline::default();
     let mut speaker = None;
-    // Open cue spans by tag name, innermost last, so an end tag can find
-    // its partner rather than closing whatever happens to be on top.
+    // Open cue spans by tag name, innermost last. An end tag closes only the
+    // innermost span; a misnested end tag is ignored.
     let mut open = OpenTags::default();
     let mut rubies: Vec<Ruby> = Vec::new();
     // Where each karaoke segment starts: (its time, its offset in `text`).
@@ -495,6 +495,12 @@ fn open_span(
 /// `</ruby>` closes an `<rt>` that is still open, which is how the last
 /// ruby text end tag may be omitted. An `<rt>` end tag with no open `<rt>`
 /// is ignored, and so is any other end tag that names nothing open.
+///
+/// An end tag closes a span only when it names the innermost open span.
+/// An end tag that does not match the innermost open span is ignored
+/// (WebVTT 1, 6.4; docling-core #1079), so `<b><i>both</b> mid</i>` keeps
+/// " mid" inside the bold and italic spans. Spans left open at the end of
+/// the cue are closed there.
 fn close_end(
     inline: &mut Inline,
     open: &mut OpenTags,
@@ -513,15 +519,8 @@ fn close_end(
     {
         finish_popped(inline, rubies, reading, &tag);
     }
-    if !open.holds(name) {
-        return;
-    }
-    while let Some(tag) = open.pop() {
-        let matched = tag.name == name;
+    if let Some(tag) = open.pop_if(|tag| tag.name == name) {
         finish_popped(inline, rubies, reading, &tag);
-        if matched {
-            return;
-        }
     }
 }
 
