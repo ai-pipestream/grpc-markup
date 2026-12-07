@@ -832,3 +832,63 @@ Second, same start
     assert!(folded.warnings[0].message.contains("start time order"));
     assert_eq!(integrity_errors(folded), Vec::<String>::new());
 }
+
+/// docling-core #1079: an end tag that does not close the innermost open span
+/// is ignored (WebVTT 1, 6.4). The cue is kept with all of its text. Spans left
+/// open at the end of the cue are closed implicitly.
+#[tokio::test]
+async fn misnested_end_tags_are_ignored_and_the_cue_is_kept() {
+    let client = client().await;
+    let document = "\
+WEBVTT
+
+00:01.000 --> 00:02.000
+<b><i>both</b> mid</i>
+
+00:02.000 --> 00:03.000
+<i>one</b> two</i>
+
+00:03.000 --> 00:04.000
+<ruby>a<rt>b<i>c</ruby>d
+";
+    let events = parse_ok(&client, document, options(pb::MarkupFormat::Vtt)).await;
+    let cues = cues(&events);
+    assert_eq!(cues.len(), 3, "no cue is dropped for a misnested end tag");
+
+    // </b> is misnested (italic is innermost) and ignored; </i> closes italic,
+    // and bold is closed at the end of the cue.
+    assert_eq!(cues[0].text, "both mid");
+    let bold: Vec<_> = cues[0]
+        .spans
+        .iter()
+        .filter(|s| styles(s).contains(&pb::SpanStyle::Bold))
+        .collect();
+    let italic: Vec<_> = cues[0]
+        .spans
+        .iter()
+        .filter(|s| styles(s).contains(&pb::SpanStyle::Italic))
+        .collect();
+    assert_eq!(bold.len(), 1);
+    assert_eq!(spanned(&cues[0].text, bold[0]), "both mid");
+    assert_eq!(italic.len(), 1);
+    assert_eq!(spanned(&cues[0].text, italic[0]), "both mid");
+
+    // </b> names nothing open and is ignored; </i> closes the italic span.
+    assert_eq!(cues[1].text, "one two");
+    assert_eq!(cues[1].spans.len(), 1);
+    assert_eq!(styles(&cues[1].spans[0]), [pb::SpanStyle::Italic]);
+    assert_eq!(spanned(&cues[1].text, &cues[1].spans[0]), "one two");
+
+    // </ruby> arrives while <i> inside <rt> is open, so it closes nothing.
+    // "d" stays inside the italic span and the ruby reading. The reading is
+    // not part of the cue text, so the text is the ruby base "a".
+    assert_eq!(cues[2].text, "a");
+    let ruby: Vec<_> = cues[2]
+        .spans
+        .iter()
+        .filter(|s| s.annotation.is_some())
+        .collect();
+    assert_eq!(ruby.len(), 1);
+    assert_eq!(spanned(&cues[2].text, ruby[0]), "a");
+    assert_eq!(ruby[0].annotation.as_deref(), Some("bcd"));
+}
