@@ -233,10 +233,6 @@ impl OpenTags {
         self.stack.last()
     }
 
-    fn holds(&self, name: &str) -> bool {
-        self.counts.contains_key(name)
-    }
-
     fn forget(&mut self, name: &str) {
         if let Some(count) = self.counts.get_mut(name) {
             *count -= 1;
