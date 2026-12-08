@@ -1152,8 +1152,11 @@ impl DocumentFold {
         let self_ref = format!("#/texts/{}", self.document.texts.len());
         let track = doc::SourceType {
             source: Some(doc::source_type::Source::Track(doc::TrackSource {
-                start_time: ms_to_seconds(cue.start_ms),
-                end_time: ms_to_seconds(cue.end_ms),
+                // A WebVTT cue always states both timings, so both are set,
+                // including a cue at 00:00.000 (schema 1.13.0: unset means
+                // untimed, never 0).
+                start_time: Some(ms_to_seconds(cue.start_ms)),
+                end_time: Some(ms_to_seconds(cue.end_ms)),
                 identifier: cue.cue_id.clone(),
                 voice: (!cue.speaker.is_empty()).then(|| cue.speaker.clone()),
             })),
@@ -3016,6 +3019,52 @@ mod tests {
     }
 
     #[test]
+    fn a_cue_at_zero_keeps_both_timings_present() {
+        use prost::Message as _;
+        let document = fold(&[
+            info(pb::MarkupFormat::Vtt),
+            pb::parse_markup_response::Event::Cue(pb::Cue {
+                index: 0,
+                cue_id: None,
+                start_ms: 0,
+                end_ms: 0,
+                speaker: String::new(),
+                text: "Instant".to_owned(),
+                source: None,
+                spans: Vec::new(),
+                timings: Vec::new(),
+            }),
+        ]);
+        let Some(doc::base_text_item::Item::Text(item)) = document.texts[0].item.as_ref() else {
+            panic!("cues fold as TextItem");
+        };
+        let base = item.base.as_ref().unwrap();
+        let Some(doc::source_type::Source::Track(track)) = base.source[0].source.as_ref() else {
+            panic!("the first source is the track");
+        };
+        assert_eq!(
+            track.start_time,
+            Some(0.0),
+            "a set 0 is a timing, not unset"
+        );
+        assert_eq!(track.end_time, Some(0.0));
+        // Presence survives the wire: both fields are written and read back.
+        let bytes = track.encode_to_vec();
+        assert_eq!(bytes[0], 0x09, "field 1 (start_time) is on the wire");
+        let back = doc::TrackSource::decode(bytes.as_slice()).unwrap();
+        assert_eq!(back.start_time, Some(0.0));
+        assert_eq!(back.end_time, Some(0.0));
+        // An untimed TrackSource writes neither field and reads back unset.
+        let untimed = doc::TrackSource {
+            voice: Some("Ann".to_owned()),
+            ..doc::TrackSource::default()
+        };
+        let back = doc::TrackSource::decode(untimed.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.start_time, None);
+        assert_eq!(back.end_time, None);
+    }
+
+    #[test]
     fn a_cue_folds_as_text_with_track_provenance() {
         let document = fold(&[
             info(pb::MarkupFormat::Vtt),
@@ -3039,8 +3088,8 @@ mod tests {
         let Some(doc::source_type::Source::Track(track)) = base.source[0].source.as_ref() else {
             panic!("the first source is the track");
         };
-        assert!((track.start_time - 1.5).abs() < f64::EPSILON);
-        assert!((track.end_time - 4.0).abs() < f64::EPSILON);
+        assert_eq!(track.start_time, Some(1.5));
+        assert_eq!(track.end_time, Some(4.0));
         assert_eq!(track.identifier.as_deref(), Some("intro"));
         assert_eq!(track.voice.as_deref(), Some("Ada"));
         let Some(doc::source_type::Source::Collector(collector)) = base.source[1].source.as_ref()

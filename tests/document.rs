@@ -300,8 +300,8 @@ async fn the_vtt_fold_carries_cue_timings_as_track_provenance() {
     let Some(doc::source_type::Source::Track(track)) = base.source[0].source.as_ref() else {
         panic!("the first source is the track");
     };
-    assert!((track.start_time - 1.0).abs() < f64::EPSILON);
-    assert!((track.end_time - 2.5).abs() < f64::EPSILON);
+    assert_eq!(track.start_time, Some(1.0));
+    assert_eq!(track.end_time, Some(2.5));
     assert_eq!(track.identifier.as_deref(), Some("intro"));
     assert_eq!(track.voice.as_deref(), Some("Ada"));
     assert!(
