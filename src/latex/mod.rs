@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The LaTeX fold: a hand-rolled, tolerant LaTeX reader (pylatexenc has no
+//! Rust counterpart, so the node model is built here) mapping the
+//! constructs below onto the shared block vocabulary.
+//!
+//! Shape of the mapping:
+//!
+//! - The preamble is skipped: the body is `\begin{document}` ..
+//!   `\end{document}`, or the whole input when the environment is absent.
+//!   `\title` / `\author` / `\date` found in the preamble still surface —
+//!   the title as `MarkupInfo.title` and a `BLOCK_LABEL_TITLE` block,
+//!   author and date as paragraphs with their macro name as `role`.
+//! - `\section` / `\subsection` / `\subsubsection` (and `\part`,
+//!   `\chapter`, `\paragraph`, `\subparagraph`) ladder onto
+//!   `BLOCK_LABEL_SECTION_HEADER` with a fixed level table
+//!   (part/chapter/section 1 through subparagraph 5).
+//! - Text runs split into paragraphs at blank lines; inline commands
+//!   flatten to their text and leave the run they covered: `\textbf`,
+//!   `\emph` and their siblings as styles, `\cite`/`\ref`/`\eqref` as
+//!   typed references to their key, `\href{u}{t}` and `\url{u}` as links,
+//!   `$..$` as a math run keeping its TeX, `~` as a space, escaped
+//!   characters as themselves; `%` comments are stripped with `\%`
+//!   respected.
+//! - `itemize` / `enumerate` / `description` nest; every flushed run
+//!   inside an item is a `BLOCK_LABEL_LIST_ITEM`, `enumerated` for
+//!   `enumerate`, a `description` term prefixed `term: `.
+//! - `tabular` becomes table events: the preamble (`{|l|c|p{5cm}|}`) is
+//!   the table's column geometry, `&` splits cells, `\\` ends rows, rule
+//!   macros (`\hline`, `\toprule`, ...) are dropped, `\multicolumn`
+//!   carries `column_span` and `\multirow` `row_span`.
+//! - `verbatim` / `lstlisting` / `minted` keep their body verbatim as
+//!   `BLOCK_LABEL_CODE` (a `[language=x]` option declares the language);
+//!   `tikzpicture` keeps its source as code declared `tikz`.
+//! - `equation` and its display-math family, `$$..$$` and `\[..\]` are
+//!   `BLOCK_LABEL_FORMULA`, verbatim with `\label{...}` lifted out into the
+//!   block's `anchor_id`, which is what an `\eqref` resolves to; `$..$`
+//!   stays inline in the enclosing text as a math run.
+//! - `\includegraphics` is an `ImageBlock` with the path verbatim; a
+//!   `\footnote` leaves a marker run where it interrupted the paragraph,
+//!   pointing at the anchor its body carries.
+//! - A `\label` anchors the block it follows (a heading, a caption) or the
+//!   paragraph it sits inside. Inside a `figure` or `table` float it
+//!   anchors the float itself: the picture or the table, never the caption
+//!   that sits beside it, because that is what a `\ref` to a figure means.
+//! - `quote` / `quotation` / `verse` paragraphs are `BLOCK_LABEL_QUOTE`;
+//!   `abstract` opens a level-1 `Abstract` header with `role: "abstract"`;
+//!   theorem environments and `proof` lead with a labelled paragraph;
+//!   `thebibliography` becomes a `References` header plus one list item
+//!   per `\bibitem`, the key its `anchor_id` rather than a prefix on its
+//!   text.
+//! - An unknown environment is descended into and flattened, with one
+//!   aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` per environment name —
+//!   tolerance, made visible.
+//!
+//! Custom `\newcommand`, `\renewcommand`, `\providecommand` (0 to 9
+//! arguments with optional `#1` default) and zero-argument `\def` macros
+//! expand with cycle and byte-budget guards; delimited `\def` forms remain
+//! unexpanded (see `docs/design.md`).
+//!
+//! Accent macros (`\"o`, `\c{c}`) become the accented letter, composed
+//! to one code point where Unicode has one, and the symbol macros of the
+//! LaTeX kernel (`\ss`, `\o`, `\S`, `\ldots`) become their characters.
+//! A macro the reader has no mapping for keeps its argument text, loses
+//! its command, and is named in one aggregated
+//! `WARNING_CODE_UNMAPPED_CONSTRUCT` per macro name.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::parse::{Block, Emitter, ParseError};
+use crate::proto::v1 as pb;
+
+mod flatten;
+mod macros;
+mod parser;
+mod table;
+#[cfg(test)]
+mod tests;
+mod vocab;
+mod walk;
+
+use flatten::flatten_nodes;
+use macros::{MAX_UNMAPPED_NAME_LEN, MAX_UNMAPPED_NAMES, Macros, collect_newcommands};
+use parser::{Node, Parser};
+use walk::{Ctx, Walk};
+
+/// How deep `{..}` groups and environments may nest before the reader
+/// stops building structure and keeps the rest of a group as text.
+pub const MAX_NESTING: usize = 128;
+
+/// The longest environment name [`Parser::peek_end_name`] looks for.
+const MAX_ENV_NAME: usize = 128;
+
+/// How many reader steps pass between cancellation checks.
+const CANCEL_STRIDE: u32 = 4096;
+
+/// Map one LaTeX document.
+///
+/// # Errors
+///
+/// [`ParseError::Invalid`] for empty input (docling's own validity rule)
+/// and [`ParseError::ConsumerGone`] when the client stopped reading.
+/// Everything else is read tolerantly, as docling reads it.
+pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
+    if text.trim().is_empty() {
+        return Err(ParseError::Invalid(
+            "empty LaTeX input; a LaTeX document has at least some text".to_owned(),
+        ));
+    }
+    let mut definitions = HashMap::new();
+    let mut opaque = HashSet::new();
+    collect_newcommands(text, &mut definitions, &mut opaque);
+
+    let mut parser = Parser::with_custom(text, emitter.cancel().clone(), &definitions);
+    let nodes = parser.nodes(None);
+    if let Some(error) = parser.cancelled.take() {
+        return Err(error);
+    }
+    emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        &format!("groups nested deeper than {MAX_NESTING} levels read as plain text"),
+        parser.flattened,
+    );
+
+    let macros = Macros::with_opaque(definitions, opaque, text.len());
+
+    // Preamble metadata surfaces even though the preamble is skipped.
+    let mut title = None;
+    let mut authors = Vec::new();
+    let mut date = None;
+    scan_metadata(&nodes, &macros, &mut title, &mut authors, &mut date);
+
+    emitter.info(title.clone(), HashMap::new())?;
+
+    let doc_body = find_document(&nodes);
+    let mut walk = Walk {
+        emitter,
+        macros,
+        title_taken: false,
+        pending_anchor: None,
+        float_anchor: None,
+    };
+    if doc_body.is_some() {
+        if let Some(text) = title {
+            walk.title_taken = true;
+            walk.emitter.text_block(Block {
+                label: pb::BlockLabel::Title,
+                text,
+                ..Block::default()
+            })?;
+        }
+        for author_nodes in authors {
+            walk.emit_authors(author_nodes)?;
+        }
+        if let Some(text) = date {
+            walk.emitter.text_block(Block {
+                label: pb::BlockLabel::Paragraph,
+                role: "date".to_owned(),
+                text,
+                ..Block::default()
+            })?;
+        }
+    }
+
+    let ctx = Ctx::default();
+    match doc_body {
+        Some(body) => walk.nodes(body, &ctx)?,
+        None => walk.nodes(&nodes, &ctx)?,
+    }
+    let starved = walk.macros.starved.get();
+    walk.emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        "\\newcommand expansion budget exhausted; later uses were left unexpanded",
+        starved,
+    );
+    let unmapped = walk.macros.unmapped.take();
+    for (name, count) in &unmapped.names {
+        walk.emitter.warn_n(
+            pb::WarningCode::UnmappedConstruct,
+            &format!(
+                "macro `\\{}` has no mapping; the command was dropped and its argument text kept",
+                name.escape_debug()
+            ),
+            *count,
+        );
+    }
+    walk.emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        &format!(
+            "other macros have no mapping (more than {MAX_UNMAPPED_NAMES} distinct names, or a \
+             name over {MAX_UNMAPPED_NAME_LEN} characters); the commands were dropped and their \
+             argument text kept"
+        ),
+        unmapped.others,
+    );
+    Ok(())
+}
+
+/// The body of the `document` environment, wherever it nests.
+fn find_document(nodes: &[Node]) -> Option<&Vec<Node>> {
+    for node in nodes {
+        match node {
+            Node::Environment { name, body, .. } => {
+                if name == "document" {
+                    return Some(body);
+                }
+                if let Some(found) = find_document(body) {
+                    return Some(found);
+                }
+            }
+            Node::Group(inner) => {
+                if let Some(found) = find_document(inner) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `\title` / `\author` / `\date` before the document body begins.
+fn scan_metadata<'n>(
+    nodes: &'n [Node],
+    macros: &Macros,
+    title: &mut Option<String>,
+    authors: &mut Vec<&'n [Node]>,
+    date: &mut Option<String>,
+) {
+    for node in nodes {
+        match node {
+            Node::Environment { name, .. } if name == "document" => return,
+            Node::Macro { name, args, .. } => match name.as_str() {
+                "title" => {
+                    if title.is_none()
+                        && let Some(arg) = args.first()
+                    {
+                        let text = flatten_nodes(arg, macros);
+                        if !text.is_empty() {
+                            *title = Some(text);
+                        }
+                    }
+                }
+                "author" => {
+                    if let Some(arg) = args.first() {
+                        authors.push(arg.as_slice());
+                    }
+                }
+                "date" => {
+                    if date.is_none()
+                        && let Some(arg) = args.first()
+                    {
+                        let text = flatten_nodes(arg, macros);
+                        if !text.is_empty() {
+                            *date = Some(text);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}

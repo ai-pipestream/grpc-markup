@@ -344,6 +344,17 @@ fn newcommand_expansion_stops_at_its_budget() {
 }
 
 #[test]
+fn unclosed_optional_custom_macro_brackets_stay_linear_5630() {
+    let document = format!(
+        "\\newcommand{{\\g}}[2][def]{{#1-#2}}\n\\begin{{document}}\n{}\n\\end{{document}}\n",
+        "\\g[a ".repeat(8_000)
+    );
+    let outcome = hostile(Format::Latex, document);
+    outcome.within(Duration::from_secs(2));
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+}
+
+#[test]
 fn unclosed_end_and_begin_runs_are_linear() {
     // 1 MB of `\end{` took 7.6 s and 1.4 MB of `\begin{` 4.9 s in release.
     for opener in [
