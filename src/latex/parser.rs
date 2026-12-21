@@ -116,6 +116,7 @@ pub(super) struct Parser<'t> {
     pub(super) flattened: u64,
     no_brace_from: usize,
     no_bracket_from: usize,
+    next_close_bracket: usize,
     custom_macros: &'t HashMap<String, CustomMacro>,
     cancel: Cancel,
     ticks: u32,
@@ -141,6 +142,7 @@ impl<'t> Parser<'t> {
             flattened: 0,
             no_brace_from: usize::MAX,
             no_bracket_from: usize::MAX,
+            next_close_bracket: 0,
             custom_macros,
             cancel,
             ticks: 0,
@@ -642,10 +644,23 @@ impl<'t> Parser<'t> {
             return None;
         }
         let content_start = self.at + 1;
+        if self.next_close_bracket < content_start {
+            match self.text[content_start..].find(']') {
+                Some(offset) => self.next_close_bracket = content_start + offset,
+                None => {
+                    self.no_bracket_from = content_start;
+                    self.at = saved;
+                    return None;
+                }
+            }
+        }
+        if self.next_close_bracket - content_start >= MAX_OPT_BYTES {
+            self.at = saved;
+            return None;
+        }
         let mut bracket_depth = 1usize;
         let mut brace_depth = 0usize;
         let mut backslashes = 0usize;
-        let mut saw_any_close = false;
         let mut chars = self.text[content_start..].char_indices().peekable();
         while let Some((index, c)) = chars.next() {
             if index >= MAX_OPT_BYTES {
@@ -678,23 +693,17 @@ impl<'t> Parser<'t> {
                 '{' if backslashes.is_multiple_of(2) => brace_depth += 1,
                 '}' if backslashes.is_multiple_of(2) => brace_depth = brace_depth.saturating_sub(1),
                 '[' if backslashes.is_multiple_of(2) && brace_depth == 0 => bracket_depth += 1,
-                ']' => {
-                    saw_any_close = true;
-                    if backslashes.is_multiple_of(2) && brace_depth == 0 {
-                        bracket_depth -= 1;
-                        if bracket_depth == 0 {
-                            let inner = self.text[content_start..content_start + index].to_owned();
-                            self.at = content_start + index + 1;
-                            return Some(inner);
-                        }
+                ']' if backslashes.is_multiple_of(2) && brace_depth == 0 => {
+                    bracket_depth -= 1;
+                    if bracket_depth == 0 {
+                        let inner = self.text[content_start..content_start + index].to_owned();
+                        self.at = content_start + index + 1;
+                        return Some(inner);
                     }
                 }
                 _ => {}
             }
             backslashes = 0;
-        }
-        if !saw_any_close {
-            self.no_bracket_from = saved;
         }
         self.at = saved;
         None

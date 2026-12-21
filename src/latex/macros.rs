@@ -178,6 +178,12 @@ pub(super) fn collect_newcommands(
     macros: &mut HashMap<String, CustomMacro>,
     opaque: &mut HashSet<String>,
 ) {
+    if !text.contains('}') {
+        // Without a closing brace no macro body can complete; still record
+        // delimited `\def\name` names in O(N) via ASCII scan.
+        scan_def_commands(text, macros, opaque);
+        return;
+    }
     for (keyword, overwrite) in [
         ("\\newcommand", true),
         ("\\renewcommand", true),
