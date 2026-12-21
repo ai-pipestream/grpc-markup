@@ -9,7 +9,7 @@ use crate::spans::Inline;
 use super::flatten::{flatten_into, flatten_macro, flatten_nodes};
 use super::macros::Macros;
 use super::parser::Node;
-use super::vocab::is_table_rule;
+use super::vocab::{is_table_color, is_table_rule};
 
 /// Emit a `tabular` environment's `TableStart`, `TableRow`, and `TableEnd` events.
 pub(super) fn emit_tabular(
@@ -53,7 +53,7 @@ pub(super) fn emit_tabular(
                 }
                 "multicolumn" => apply_span(&mut row.spans.0, args, macros, &mut row.cell),
                 "multirow" => apply_span(&mut row.spans.1, args, macros, &mut row.cell),
-                _ if is_table_rule(name) => {}
+                _ if is_table_rule(name) || is_table_color(name) => {}
                 _ => flatten_macro(
                     name,
                     opt.as_deref(),

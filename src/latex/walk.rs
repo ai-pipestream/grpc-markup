@@ -10,7 +10,10 @@ use super::flatten::{clean_math, expand_math_raw, flatten_into, flatten_macro, f
 use super::macros::{Flattened, Macros};
 use super::parser::{Node, Parser};
 use super::table::emit_tabular;
-use super::vocab::{HEADINGS, MATH_ENVS, THEOREM_ENVS, layout_env_spec};
+use super::vocab::{HEADINGS, MATH_ENVS, THEOREM_ENVS, is_paragraph_break, layout_env_spec};
+
+/// The counter of each enumerate level; LaTeX allows four levels.
+const ENUMERATE_COUNTERS: [&str; 4] = ["enumi", "enumii", "enumiii", "enumiv"];
 
 /// What the surrounding structure makes of a flushed text run.
 #[derive(Clone, Default)]
@@ -20,6 +23,9 @@ pub(super) struct Ctx {
     quote: u32,
     /// Inside a list item: every flushed run is a list item at this depth.
     list: Option<(bool, u32)>,
+    /// The printed number of the current enumerate item, when it differs
+    /// from the item's position in the list.
+    marker: Option<String>,
 }
 
 /// The mapping walk over parsed nodes.
@@ -35,6 +41,11 @@ pub(super) struct Walk<'w, 'e> {
     /// happens to sit beside it, so it waits for the picture or the table
     /// rather than being claimed by the block before it.
     pub(super) float_anchor: Option<String>,
+    /// Nesting depth of the enumerate being walked, 0 outside any.
+    pub(super) enumerate_depth: u32,
+    /// Last printed number of the most recent enumerate at each level,
+    /// which enumitem's `resume` continues.
+    pub(super) enumerate_last: [i32; 4],
 }
 
 impl Walk<'_, '_> {
@@ -141,6 +152,13 @@ impl Walk<'_, '_> {
             {
                 self.pending_anchor = Some(key);
             }
+            return Ok(());
+        }
+        if is_paragraph_break(name) {
+            self.flush(buffer, ctx)?;
+            return Ok(());
+        }
+        if name == "setcounter" {
             return Ok(());
         }
         if !self.is_structural(name) && self.macros.defs.contains_key(name) {
@@ -375,35 +393,24 @@ impl Walk<'_, '_> {
             }
             _ if MATH_ENVS.contains(&base) => self.formula(raw, None),
             _ if THEOREM_ENVS.contains(&base) => {
-                let mut lead = base.to_owned();
-                lead[..1].make_ascii_uppercase();
-                self.emitter.text_block(Block {
-                    label: pb::BlockLabel::Paragraph,
-                    role: base.to_owned(),
-                    text: format!("{lead}."),
-                    ..Block::default()
-                })?;
+                self.emit_theorem_lead(base, opt, false)?;
                 self.nodes(body, ctx)
             }
             "proof" => {
-                self.emitter.text_block(Block {
-                    label: pb::BlockLabel::Paragraph,
-                    role: "proof".to_owned(),
-                    text: "Proof.".to_owned(),
-                    ..Block::default()
-                })?;
+                self.emit_theorem_lead("proof", opt, true)?;
                 self.nodes(body, ctx)
             }
             "quote" | "quotation" | "verse" => {
                 let quoted = Ctx {
                     quote: ctx.quote + 1,
                     list: ctx.list,
+                    marker: ctx.marker.clone(),
                 };
                 self.nodes(body, &quoted)
             }
-            "itemize" => self.list(body, false, ctx),
-            "enumerate" => self.list(body, true, ctx),
-            "description" => self.list(body, false, ctx),
+            "itemize" => self.list(body, false, None, ctx),
+            "enumerate" => self.list(body, true, opt, ctx),
+            "description" => self.list(body, false, None, ctx),
             "tabular" => emit_tabular(self.emitter, &self.macros, &mut self.float_anchor, body),
             "verbatim" | "lstlisting" | "minted" => self.emit_code_env(base, opt, arg, raw),
             "tikzpicture" => self.emit_tikz_env(raw),
@@ -482,38 +489,138 @@ impl Walk<'_, '_> {
         self.macros.footnote_key()
     }
 
+    /// A theorem or proof lead-in: the environment name, plus an optional
+    /// note, with the formatting LaTeX prints (`Theorem.` bold, `Proof.`
+    /// italic) rather than Markdown markers in the text.
+    fn emit_theorem_lead(
+        &mut self,
+        base: &str,
+        opt: Option<&str>,
+        proof: bool,
+    ) -> Result<(), ParseError> {
+        let note = opt
+            .map(|raw| {
+                let nodes =
+                    Parser::with_custom(raw, Cancel::default(), &self.macros.defs).nodes(None);
+                flatten_nodes(&nodes, &self.macros)
+            })
+            .filter(|text| !text.is_empty());
+        let text = if proof {
+            match note {
+                Some(note) if note.ends_with('.') => note,
+                Some(note) => format!("{note}."),
+                None => "Proof.".to_owned(),
+            }
+        } else {
+            let mut lead = base.to_owned();
+            if let Some(first) = lead.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            match note {
+                Some(note) => format!("{lead} ({note})."),
+                None => format!("{lead}."),
+            }
+        };
+        let mut inline = Inline::default();
+        inline.open(Mark::style(if proof {
+            pb::SpanStyle::Italic
+        } else {
+            pb::SpanStyle::Bold
+        }));
+        inline.push(&text);
+        inline.close();
+        let (text, spans) = inline.take();
+        self.emitter.text_block(Block {
+            label: pb::BlockLabel::Paragraph,
+            role: base.to_owned(),
+            text,
+            spans,
+            ..Block::default()
+        })
+    }
+
     /// An `itemize` / `enumerate` / `description` body: nodes split on
     /// `\item`, each item's runs flushed as list items.
-    fn list(&mut self, body: &[Node], enumerated: bool, ctx: &Ctx) -> Result<(), ParseError> {
+    fn list(
+        &mut self,
+        body: &[Node],
+        enumerated: bool,
+        options: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), ParseError> {
         let depth = ctx.list.map_or(1, |(_, depth)| depth + 1);
-        let item_ctx = Ctx {
-            quote: ctx.quote,
-            list: Some((enumerated, depth)),
+        let (leading, items) = split_list_items(body);
+        let numbers = if enumerated {
+            Some(self.enumerate_numbers(options, &leading, &items))
+        } else {
+            None
         };
-        let mut current: Vec<Node> = Vec::new();
-        let mut seen_item = false;
-        for node in body {
-            if let Node::Macro { name, opt, .. } = node
-                && name == "item"
-            {
-                if seen_item && !current.is_empty() {
-                    self.nodes(&current, &item_ctx)?;
-                }
-                current = Vec::new();
-                seen_item = true;
-                if let Some(term) = opt {
-                    // The description term leads the item text.
+        let marked = numbers
+            .as_ref()
+            .is_some_and(|numbers| *numbers != (1..=numbers.len() as i32).collect::<Vec<_>>());
+        if enumerated {
+            self.enumerate_depth += 1;
+        }
+        let result = (|| {
+            for (index, item) in items.iter().enumerate() {
+                let marker = marked.then(|| {
+                    let number = numbers.as_ref().expect("enumerated numbers")[index];
+                    format!("{number}.")
+                });
+                let item_ctx = Ctx {
+                    quote: ctx.quote,
+                    list: Some((enumerated, depth)),
+                    marker,
+                };
+                let mut current = Vec::new();
+                if let Some(term) = item.term.as_deref() {
                     current.push(Node::Text(format!("{}: ", term.trim())));
                 }
-                continue;
+                current.extend(item.nodes.iter().cloned());
+                if !current.is_empty() {
+                    self.nodes(&current, &item_ctx)?;
+                }
             }
-            current.push(node.clone());
+            if items.is_empty() && !leading.is_empty() {
+                self.nodes(&leading, ctx)?;
+            }
+            Ok(())
+        })();
+        if enumerated {
+            self.enumerate_depth = self.enumerate_depth.saturating_sub(1);
         }
-        if !current.is_empty() {
-            let tail_ctx = if seen_item { &item_ctx } else { ctx };
-            self.nodes(&current, tail_ctx)?;
+        result
+    }
+
+    /// The numbers LaTeX prints for one enumerate, from `start`, `resume`
+    /// and `\setcounter` of this level's counter.
+    fn enumerate_numbers(
+        &mut self,
+        options: Option<&str>,
+        leading: &[Node],
+        items: &[ListItem],
+    ) -> Vec<i32> {
+        let level = self.enumerate_depth.min(3) as usize;
+        let mut counter = enumerate_start(options, self.enumerate_last[level]) - 1;
+        apply_setcounter(
+            leading,
+            ENUMERATE_COUNTERS[level],
+            &mut counter,
+            &self.macros,
+        );
+        let mut numbers = Vec::with_capacity(items.len());
+        for item in items {
+            counter += 1;
+            numbers.push(counter);
+            apply_setcounter(
+                &item.nodes,
+                ENUMERATE_COUNTERS[level],
+                &mut counter,
+                &self.macros,
+            );
         }
-        Ok(())
+        self.enumerate_last[level] = counter;
+        numbers
     }
 
     /// A `thebibliography` body: one list item per `\bibitem`, its key the
@@ -581,9 +688,7 @@ impl Walk<'_, '_> {
                 label: pb::BlockLabel::ListItem,
                 text,
                 enumerated,
-                // LaTeX numbering is implicit; there is no marker "as
-                // written" to carry.
-                marker: None,
+                marker: ctx.marker.clone(),
                 list_depth: Some(depth),
                 hyperlink,
                 spans,
@@ -763,6 +868,105 @@ fn label_after(nodes: &[Node], index: usize, macros: &Macros) -> Option<(String,
         }
     }
     None
+}
+
+/// One `\item` of a list, with the optional description term.
+struct ListItem {
+    term: Option<String>,
+    nodes: Vec<Node>,
+}
+
+/// Split a list body into the nodes before the first `\item` and the items.
+fn split_list_items(body: &[Node]) -> (Vec<Node>, Vec<ListItem>) {
+    let mut leading = Vec::new();
+    let mut items = Vec::new();
+    let mut current: Option<ListItem> = None;
+    for node in body {
+        if let Node::Macro { name, opt, .. } = node
+            && name == "item"
+        {
+            if let Some(item) = current.take() {
+                items.push(item);
+            }
+            current = Some(ListItem {
+                term: opt.clone(),
+                nodes: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(item) = current.as_mut() {
+            item.nodes.push(node.clone());
+        } else {
+            leading.push(node.clone());
+        }
+    }
+    if let Some(item) = current {
+        items.push(item);
+    }
+    (leading, items)
+}
+
+/// The first number of an enumerate from enumitem `start` / `resume`.
+fn enumerate_start(options: Option<&str>, resume_from: i32) -> i32 {
+    let mut start = 1;
+    let Some(options) = options else {
+        return start;
+    };
+    for entry in split_top_level_commas(options) {
+        let entry = entry.trim();
+        if entry.eq_ignore_ascii_case("resume") || entry.eq_ignore_ascii_case("resume*") {
+            start = resume_from + 1;
+        } else if let Some((key, value)) = entry.split_once('=')
+            && key.trim().eq_ignore_ascii_case("start")
+            && let Some(number) = parse_int(value)
+        {
+            start = number;
+        }
+    }
+    start
+}
+
+/// Apply `\setcounter{counter}{N}` found in `nodes` to `value`. Nested
+/// lists keep their own counters and are not descended into.
+fn apply_setcounter(nodes: &[Node], counter: &str, value: &mut i32, macros: &Macros) {
+    for node in nodes {
+        match node {
+            Node::Macro { name, args, .. } if name == "setcounter" => {
+                let Some(which) = args.first().map(|arg| flatten_nodes(arg, macros)) else {
+                    continue;
+                };
+                if which.trim() != counter {
+                    continue;
+                }
+                if let Some(number) = args
+                    .get(1)
+                    .map(|arg| flatten_nodes(arg, macros))
+                    .and_then(|text| parse_int(&text))
+                {
+                    *value = number;
+                }
+            }
+            Node::Group(inner) => apply_setcounter(inner, counter, value, macros),
+            Node::Environment { name, body, .. } => {
+                let base = name.trim_end_matches('*');
+                if matches!(base, "enumerate" | "itemize" | "description") {
+                    continue;
+                }
+                apply_setcounter(body, counter, value, macros);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `text` as an integer, or `None` when it is not a plain integer.
+fn parse_int(text: &str) -> Option<i32> {
+    let text = text.trim().trim_matches(|c| c == '{' || c == '}').trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// True when a group holds only inline content, docling's

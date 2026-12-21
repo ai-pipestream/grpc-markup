@@ -10,7 +10,8 @@ use super::macros::{Flattened, Macros, scan_balanced_brace, scan_balanced_bracke
 use super::parser::{Node, Parser};
 use super::vocab::{
     BARE_IGNORED, ESCAPED, GREEDY_IGNORED, INVISIBLE, SPACES, accent_named, accented,
-    citation_kind, is_table_rule, is_text_wrapper, symbol, wrapper_mark,
+    citation_kind, is_table_color, is_table_rule, is_text_wrapper, is_word_separator, symbol,
+    wrapper_mark,
 };
 
 /// Nodes flattened to inline text, with the runs they carry recorded.
@@ -37,7 +38,13 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                     Mark::style(pb::SpanStyle::Math).with_raw(&expanded),
                 );
             }
-            Node::Environment { body, .. } => flatten_into(body, macros, depth, out),
+            Node::Environment { name, body, .. } => {
+                if name.trim_end_matches('*') == "tabular" {
+                    flatten_into(tabular_cells(body), macros, depth, out);
+                } else {
+                    flatten_into(body, macros, depth, out);
+                }
+            }
             Node::Macro {
                 name,
                 opt,
@@ -57,6 +64,19 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                 );
             }
         }
+    }
+}
+
+/// The cells of a `tabular` body, skipping the leading column specification
+/// so a nested table flattened into a cell does not leak `{@{}c@{}}`.
+fn tabular_cells(body: &[Node]) -> &[Node] {
+    let first = body
+        .iter()
+        .position(|node| !matches!(node, Node::Text(text) if text.trim().is_empty()));
+    match first.and_then(|at| body.get(at).map(|node| (at, node))) {
+        Some((at, Node::Group(_))) => &body[at + 1..],
+        Some((at, _)) => &body[at..],
+        None => &[],
     }
 }
 
@@ -87,11 +107,14 @@ pub(super) fn flatten_macro(
             return;
         }
     }
-    if SPACES.contains(&name) {
+    if SPACES.contains(&name) || is_word_separator(name) {
         out.space();
         return;
     }
-    if INVISIBLE.contains(&name) || is_table_rule(name) {
+    if INVISIBLE.contains(&name) || is_table_rule(name) || is_table_color(name) {
+        return;
+    }
+    if name == "setcounter" {
         return;
     }
     match name {

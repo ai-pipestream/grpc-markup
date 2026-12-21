@@ -805,10 +805,10 @@ impl DocumentFold {
     /// column the cell asks for; [`dense_table_data`] settles the asks
     /// against each other once the whole table is known.
     fn on_table_row(&mut self, row: &pb::TableRow) {
-        if !self
+        if self
             .table
             .as_ref()
-            .is_some_and(|table| table.reference == row.table_ref)
+            .is_none_or(|table| table.reference != row.table_ref)
         {
             return;
         }

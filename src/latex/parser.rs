@@ -64,6 +64,9 @@ pub(super) enum Sig {
     OptOnly,
     /// Table rule with optional `[..]`, optional `(trim)` (`\cmidrule`), and `n` brace args.
     Rule(usize),
+    /// `\rowcolor[model]{color}[left][right]`: the overhangs are optional
+    /// and must not be taken from a following `\cellcolor`.
+    RowColor,
     /// Every adjacent `[..]` and `{..}`, discarded with the macro.
     Greedy,
 }
@@ -81,8 +84,10 @@ pub(super) fn signature(name: &str) -> Sig {
         "toprule" | "midrule" | "bottomrule" | "item" => return Sig::OptOnly,
         "cline" | "cmidrule" => return Sig::Rule(1),
         "specialrule" => return Sig::Rule(3),
-        "href" | "textcolor" | "colorbox" => return Sig::Fixed(2),
-        "multicolumn" | "multirow" => return Sig::Fixed(3),
+        "href" | "textcolor" | "colorbox" | "setcounter" => return Sig::Fixed(2),
+        "multicolumn" | "multirow" | "rowcolors" => return Sig::Fixed(3),
+        "cellcolor" | "arrayrulecolor" | "doublerulesepcolor" => return Sig::Fixed(1),
+        "rowcolor" => return Sig::RowColor,
         _ => {}
     }
     let fixed_one = HEADINGS.iter().any(|(heading, _)| *heading == name)
@@ -410,6 +415,13 @@ impl<'t> Parser<'t> {
                 let _ = is_table_rule(base);
                 (None, None, Vec::new())
             }
+            Sig::RowColor => {
+                let opt = self.take_opt();
+                let args = self.take_braced_nodes(1);
+                let _ = self.take_opt();
+                let _ = self.take_opt();
+                (opt, None, args)
+            }
             Sig::Greedy => {
                 self.consume_greedy_args();
                 (None, None, Vec::new())
@@ -572,6 +584,12 @@ impl<'t> Parser<'t> {
             } else if base == "minted" {
                 let opt = self.take_opt();
                 let arg = self.take_braced_raw();
+                (opt, arg)
+            } else if name == "tabular*" {
+                // `\begin{tabular*}{width}[pos]{cols}`: the width is not
+                // the column specification, and `[pos]` sits after it.
+                let arg = self.take_braced_raw();
+                let opt = self.take_opt();
                 (opt, arg)
             } else {
                 (self.take_opt(), None)

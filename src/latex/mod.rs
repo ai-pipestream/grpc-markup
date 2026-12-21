@@ -21,14 +21,21 @@
 //!   typed references to their key, `\href{u}{t}` and `\url{u}` as links,
 //!   `$..$` as a math run keeping its TeX, `~` as a space, escaped
 //!   characters as themselves; `%` comments are stripped with `\%`
-//!   respected.
+//!   respected. `\pageref`, `\cref`, `\citealt` and their siblings keep
+//!   the same typed key runs as `\cite` and `\ref`. Spacing macros such
+//!   as `\hspace`, `\linebreak` and `\par` leave a word break so adjacent
+//!   words never join.
 //! - `itemize` / `enumerate` / `description` nest; every flushed run
 //!   inside an item is a `BLOCK_LABEL_LIST_ITEM`, `enumerated` for
-//!   `enumerate`, a `description` term prefixed `term: `.
-//! - `tabular` becomes table events: the preamble (`{|l|c|p{5cm}|}`) is
-//!   the table's column geometry, `&` splits cells, `\\` ends rows, rule
-//!   macros (`\hline`, `\toprule`, ...) are dropped, `\multicolumn`
-//!   carries `column_span` and `\multirow` `row_span`.
+//!   `enumerate`, a `description` term prefixed `term: `. An `enumerate`
+//!   that starts at 1 keeps an empty marker; `start=N`, `resume` and
+//!   `\setcounter{enumi}{N}` write the printed number onto `marker`.
+//! - `tabular` and `tabular*` become table events: the preamble
+//!   (`{|l|c|p{5cm}|}`) is the table's column geometry, `&` splits cells,
+//!   `\\` ends rows, rule macros (`\hline`, `\toprule`, ...) and color
+//!   macros (`\cellcolor`, `\rowcolor`, ...) are dropped, `\multicolumn`
+//!   carries `column_span` and `\multirow` `row_span`. `tabular*` consumes
+//!   its `{width}` (and optional `[pos]`) before the column spec.
 //! - `verbatim` / `lstlisting` / `minted` keep their body verbatim as
 //!   `BLOCK_LABEL_CODE` (a `[language=x]` option declares the language);
 //!   `tikzpicture` keeps its source as code declared `tikz`.
@@ -45,7 +52,8 @@
 //!   that sits beside it, because that is what a `\ref` to a figure means.
 //! - `quote` / `quotation` / `verse` paragraphs are `BLOCK_LABEL_QUOTE`;
 //!   `abstract` opens a level-1 `Abstract` header with `role: "abstract"`;
-//!   theorem environments and `proof` lead with a labelled paragraph;
+//!   theorem environments and `proof` lead with a formatted paragraph
+//!   (`Theorem.` bold, `Proof.` italic) that keeps an optional note;
 //!   `thebibliography` becomes a `References` header plus one list item
 //!   per `\bibitem`, the key its `anchor_id` rather than a prefix on its
 //!   text.
@@ -139,6 +147,8 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
         title_taken: false,
         pending_anchor: None,
         float_anchor: None,
+        enumerate_depth: 0,
+        enumerate_last: [0; 4],
     };
     if doc_body.is_some() {
         if let Some(text) = title {
