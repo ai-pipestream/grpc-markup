@@ -473,3 +473,118 @@ async fn text_in_a_table_before_any_cell_is_reported() {
         status(&events).warnings
     );
 }
+
+#[tokio::test]
+async fn fenced_code_lengths_literal_blocks_and_setext_titles_match_5045() {
+    let document = "\
+= Main Title
+
+Longer Fence
+------------
+
+[source,python]
+------
+print(\"before\")
+----
+print(\"after\")
+------
+
+....
+literal *not bold*
+----
+....
+
+====
+Inside
+------
+let x = 1;
+------
+====
+
+.Keep caption
+----
+captioned code
+----
+
+== ATX Section
+";
+    let client = client().await;
+    let events = parse_ok(&client, document, options(pb::MarkupFormat::Asciidoc)).await;
+
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Title)),
+        ["Main Title"]
+    );
+    let headers = blocks_labelled(&events, pb::BlockLabel::SectionHeader);
+    assert_eq!(texts(&headers), ["Longer Fence", "ATX Section"]);
+    assert_eq!(headers[0].level, Some(1));
+    assert_eq!(headers[1].level, Some(1));
+
+    let paragraphs = blocks_labelled(&events, pb::BlockLabel::Paragraph);
+    assert_eq!(
+        texts(&paragraphs),
+        ["Inside"],
+        "setext underline does not fire inside an open content block"
+    );
+
+    let code = blocks_labelled(&events, pb::BlockLabel::Code);
+    assert_eq!(code.len(), 4);
+    assert_eq!(code[0].language.as_deref(), Some("python"));
+    assert_eq!(code[0].text, "print(\"before\")\n----\nprint(\"after\")");
+    assert!(code[1].language.is_none());
+    assert_eq!(code[1].text, "literal *not bold*\n----");
+    assert!(code[2].language.is_none());
+    assert_eq!(code[2].text, "let x = 1;");
+    assert_eq!(code[3].text, "captioned code");
+}
+
+#[tokio::test]
+async fn wrapped_list_items_stay_joined_and_respect_continuations_5433() {
+    let document = "\
+* first item
+wrapped second line
+and third line
+// comment inside item
+wrapped after comment
+** nested item +
+hard break line
++
+[source,sh]
+----
+echo hi
+----
++
+1. numbered item
+continues here
+====
+prose after list
+====
+";
+    let client = client().await;
+    let events = parse_ok(&client, document, options(pb::MarkupFormat::Asciidoc)).await;
+
+    let items = blocks_labelled(&events, pb::BlockLabel::ListItem);
+    assert_eq!(
+        texts(&items),
+        [
+            "first item wrapped second line and third line wrapped after comment",
+            "nested item\nhard break line",
+            "numbered item continues here",
+        ]
+    );
+    assert_eq!(items[0].list_depth, Some(1));
+    assert!(!items[0].enumerated);
+    assert_eq!(items[1].list_depth, Some(2));
+    assert!(items[2].enumerated);
+
+    let code = blocks_labelled(&events, pb::BlockLabel::Code);
+    assert_eq!(texts(&code), ["echo hi"]);
+    assert_eq!(code[0].language.as_deref(), Some("sh"));
+
+    let paragraphs = blocks_labelled(&events, pb::BlockLabel::Paragraph);
+    assert_eq!(
+        texts(&paragraphs),
+        ["prose after list"],
+        "wrapped list lines and `+` continuation markers must not become paragraphs"
+    );
+}

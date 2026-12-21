@@ -42,7 +42,13 @@ use std::collections::HashMap;
 
 use crate::parse::{Block, Emitter, Image, ParseError, Table, scalar};
 use crate::proto::v1 as pb;
-use crate::spans::{Inline, Mark};
+use crate::spans::Inline;
+
+mod table;
+#[cfg(test)]
+mod tests;
+
+use table::{CellSpec, continue_cell, split_cell_spec, table_row};
 
 /// The admonition labels AsciiDoc puts before a paragraph, each with the
 /// kind it declares. The parser matched these and then kept only the fact
@@ -86,12 +92,12 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
         in_table: false,
         table_row_index: 0,
         open_row: None,
+        open_list_item: None,
         listing: None,
+        open_content_blocks: Vec::new(),
+        comment_delimiter: None,
     };
-    for (index, line) in lines.iter().enumerate() {
-        let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        walk.line(line, line_no)?;
-    }
+    walk.run(&lines)?;
     walk.finish()
 }
 
@@ -190,42 +196,6 @@ fn source_attribute(line: &str) -> Option<Option<String>> {
     )
 }
 
-/// One table row: the specifier of its first cell, when the line opens
-/// with one, and everything after the `|` that starts that cell.
-///
-/// `|Name |Role` is a row with no leading specifier; `2+^|Spanning` is a
-/// row whose first cell spans two columns. A line with no `|` at all is
-/// layout between rows, not a row.
-fn table_row(line: &str) -> Option<(Option<CellSpec>, &str)> {
-    let pipe = line.find('|')?;
-    let head = line[..pipe].trim();
-    let lead = if head.is_empty() {
-        None
-    } else {
-        Some(parse_cell_spec(head)?)
-    };
-    Some((lead, &line[pipe + 1..]))
-}
-
-/// Append a continuation line to a cell, a space apart. A style run that
-/// reached the end of the cell's text reaches the end of the continuation
-/// too: the specifier styled the whole cell, not its first line.
-fn continue_cell(cell: &mut pb::TableCell, text: &str) {
-    let before = u32::try_from(cell.text.chars().count()).unwrap_or(u32::MAX);
-    if !cell.text.is_empty() {
-        cell.text.push(' ');
-    }
-    cell.text.push_str(text);
-    let after = u32::try_from(cell.text.chars().count()).unwrap_or(u32::MAX);
-    for span in &mut cell.spans {
-        if let Some(range) = span.range.as_mut()
-            && range.end == before
-        {
-            range.end = after;
-        }
-    }
-}
-
 /// The id an anchor line declares, when the whole line is one anchor.
 ///
 /// AsciiDoc writes `[[id]]` or `[[id,reference text]]` on its own line to
@@ -287,159 +257,62 @@ fn take_anchors(text: &str) -> (String, Vec<pb::InlineSpan>) {
     (out, spans)
 }
 
-/// True for a listing-block fence: a line of four or more dashes.
-fn is_listing_fence(line: &str) -> bool {
-    let trimmed = line.trim_end();
-    trimmed.len() >= 4 && trimmed.bytes().all(|b| b == b'-')
-}
-
-/// One AsciiDoc cell specifier, parsed rather than deleted.
-///
-/// The grammar the fold already recognized: a duplication factor (`3*`), a
-/// span factor (`2+`, `2.3+` for columns and rows), an alignment (`<`, `^`,
-/// `>`, and the same three after a `.` for the vertical one) and one style
-/// letter. Every part of it lands on the cell now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CellSpec {
-    /// How many following cells this specifier applies to.
-    repeat: u32,
-    column_span: u32,
-    row_span: u32,
-    align: pb::Alignment,
-    valign: pb::Alignment,
-    /// The style letter, when the specifier names one.
-    style: Option<char>,
-}
-
-impl Default for CellSpec {
-    fn default() -> Self {
-        Self {
-            repeat: 1,
-            column_span: 1,
-            row_span: 1,
-            align: pb::Alignment::Unspecified,
-            valign: pb::Alignment::Unspecified,
-            style: None,
-        }
+/// True for a listing or literal block fence: four or more `-` or `.` bytes.
+/// Returns `(delimiter, is_literal)`.
+fn fence_delimiter(line: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim();
+    if trimmed.len() >= 4 && trimmed.bytes().all(|b| b == b'-') {
+        Some((trimmed.to_owned(), false))
+    } else if trimmed.len() >= 4 && trimmed.bytes().all(|b| b == b'.') {
+        Some((trimmed.to_owned(), true))
+    } else {
+        None
     }
 }
 
-impl CellSpec {
-    /// True when the style letter marks the cell as a header.
-    const fn is_header(self) -> bool {
-        matches!(self.style, Some('h'))
-    }
-
-    /// The run the style letter puts over the whole cell text, if any.
-    fn style_mark(self) -> Option<Mark> {
-        match self.style? {
-            'e' => Some(Mark::style(pb::SpanStyle::Italic)),
-            's' => Some(Mark::style(pb::SpanStyle::Bold)),
-            'm' | 'l' => Some(Mark::style(pb::SpanStyle::Code)),
-            _ => None,
-        }
-    }
+/// True for an AsciiDoc comment block delimiter (`////` or more slashes).
+fn is_comment_fence(trimmed: &str) -> bool {
+    trimmed.len() >= 4 && trimmed.bytes().all(|b| b == b'/')
 }
 
-/// Split a row fragment into the text of the cell it closes and the
-/// specifier of the cell it opens.
-///
-/// A specifier sits immediately before the `|` that starts its cell, which
-/// is why it is found at the *end* of the previous fragment: only when it
-/// stands alone as the last whitespace-separated token.
-fn split_cell_spec(text: &str) -> (&str, Option<CellSpec>) {
-    let trimmed = text.trim_end();
-    // The token starts after the last whitespace character, which may be
-    // more than one byte long (a no-break space is two).
-    let token_start = trimmed
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(at, c)| at + c.len_utf8());
-    let token = &trimmed[token_start..];
-    match (!token.is_empty())
-        .then(|| parse_cell_spec(token))
-        .flatten()
-    {
-        Some(spec) => (trimmed[..token_start].trim_end(), Some(spec)),
-        None => (trimmed, None),
-    }
+/// True for an AsciiDoc delimited content block marker (`--`, `====`,
+/// `****`, `____`, or `++++`).
+fn is_content_delimiter(trimmed: &str) -> bool {
+    trimmed == "--"
+        || (trimmed.len() >= 4
+            && (trimmed.bytes().all(|b| b == b'=')
+                || trimmed.bytes().all(|b| b == b'*')
+                || trimmed.bytes().all(|b| b == b'_')
+                || trimmed.bytes().all(|b| b == b'+')))
 }
 
-/// The cell-specifier grammar, or `None` when the token is ordinary text.
-fn parse_cell_spec(token: &str) -> Option<CellSpec> {
-    let mut spec = CellSpec::default();
-    let mut rest = token;
-    let mut saw_factor = false;
-    // (digits[.digits][*+])*
-    loop {
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
-        if digits == 0 {
-            break;
-        }
-        let first: u32 = rest[..digits].parse().ok()?;
-        let mut second = None;
-        let mut after = &rest[digits..];
-        if let Some(stripped) = after.strip_prefix('.') {
-            let fraction = stripped.chars().take_while(char::is_ascii_digit).count();
-            if fraction == 0 {
-                return None;
-            }
-            second = stripped[..fraction].parse::<u32>().ok();
-            after = &stripped[fraction..];
-        }
-        match after.chars().next() {
-            // `2+` spans columns; `2.3+` spans columns and rows.
-            Some('+') => {
-                spec.column_span = first.max(1);
-                spec.row_span = second.unwrap_or(1).max(1);
-            }
-            // `3*` applies this specifier to the next three cells.
-            Some('*') => spec.repeat = first.max(1),
-            _ => return None,
-        }
-        saw_factor = true;
-        rest = &after[1..];
-    }
-    let horizontal = |c: char| match c {
-        '<' => pb::Alignment::Left,
-        '^' => pb::Alignment::Center,
-        _ => pb::Alignment::Right,
-    };
-    let mut saw_alignment = false;
-    if let Some(first) = rest.chars().next().filter(|c| "<^>".contains(*c)) {
-        spec.align = horizontal(first);
-        saw_alignment = true;
-        rest = &rest[1..];
-    }
-    if let Some(stripped) = rest.strip_prefix('.') {
-        let vertical = stripped.chars().next().filter(|c| "<^>".contains(*c))?;
-        spec.valign = match vertical {
-            '<' => pb::Alignment::Top,
-            '^' => pb::Alignment::Middle,
-            _ => pb::Alignment::Bottom,
-        };
-        saw_alignment = true;
-        rest = &stripped[1..];
-    }
-    let mut saw_style = false;
-    if let Some(style) = rest.chars().next().filter(|c| "adehlms".contains(*c)) {
-        spec.style = Some(style);
-        saw_style = true;
-        rest = &rest[1..];
-    }
-    // The token has to be a specifier and nothing else, and it has to say
-    // something: a bare `h|` is the header-cell style, but a token that
-    // matched no part of the grammar is prose.
-    if !rest.is_empty() || !(saw_factor || saw_alignment || saw_style) {
+/// Two-line hyphen-underlined level-1 setext section title (`Title\n-----`).
+fn setext_title(lines: &[&str], index: usize) -> Option<String> {
+    let raw_title = lines.get(index)?.trim_end();
+    let underline = lines.get(index + 1)?.trim();
+    if underline.is_empty() || !underline.bytes().all(|b| b == b'-') {
         return None;
     }
-    Some(spec)
+    let title = raw_title.trim();
+    if title.is_empty()
+        || title.starts_with(['.', '[', ':'])
+        || title.starts_with("//")
+        || title == "|==="
+        || heading(title).is_some()
+        || list_item(raw_title).is_some()
+        || image_macro(title).is_some()
+        || !title.chars().any(char::is_alphanumeric)
+    {
+        return None;
+    }
+    (title.chars().count().abs_diff(underline.len()) <= 1).then(|| title.to_owned())
 }
 
-/// An open listing block being captured.
+/// An open listing or literal block being captured.
 struct Listing {
     language: Option<String>,
+    delimiter: String,
+    is_literal: bool,
     line: u32,
     lines: Vec<String>,
 }
@@ -463,43 +336,151 @@ struct Walk<'w, 'e> {
     /// The row read last, held until the next row or the end of the table:
     /// a cell runs until the next `|`, so a line with none continues it.
     open_row: Option<(bool, Vec<pb::TableCell>)>,
+    /// The list item held open across wrapped lines and inline comments.
+    open_list_item: Option<Block>,
     listing: Option<Listing>,
+    /// Stack of open delimited content block fences (`--`, `====`, `****`, `____`, `++++`).
+    open_content_blocks: Vec<String>,
+    /// Active comment-block delimiter (`////`), when inside one.
+    comment_delimiter: Option<String>,
 }
 
 impl Walk<'_, '_> {
-    fn line(&mut self, line: &str, line_no: u32) -> Result<(), ParseError> {
-        // A listing block swallows everything up to its closing fence.
+    /// True when at the start of a top-level block outside open structures.
+    fn at_top_level_block_start(&self) -> bool {
+        self.listing.is_none()
+            && !self.in_table
+            && self.comment_delimiter.is_none()
+            && self.open_content_blocks.is_empty()
+            && self.paragraph.is_empty()
+            && self.open_list_item.is_none()
+    }
+
+    /// Walk normalized source lines by index so two-line titles and matching
+    /// closing fences can inspect ahead.
+    fn run(&mut self, lines: &[&str]) -> Result<(), ParseError> {
+        let mut index = 0usize;
+        while index < lines.len() {
+            let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            if self.at_top_level_block_start()
+                && let Some(title) = setext_title(lines, index)
+            {
+                self.pending_language = None;
+                self.caption = None;
+                self.emitter.text_block(Block {
+                    label: pb::BlockLabel::SectionHeader,
+                    text: title,
+                    level: Some(1),
+                    source_line: Some(line_no),
+                    anchor_id: self.pending_anchor.take(),
+                    ..Block::default()
+                })?;
+                index += 2;
+                continue;
+            }
+            self.line(lines[index], &lines[index + 1..], line_no)?;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &str, ahead: &[&str], line_no: u32) -> Result<(), ParseError> {
+        let trimmed = line.trim();
+        // A listing or literal block swallows everything up to its matching delimiter.
         if let Some(listing) = self.listing.as_mut() {
-            if is_listing_fence(line) {
+            if trimmed == listing.delimiter {
                 let listing = self.listing.take().expect("just matched");
                 return self.emit_listing(listing);
             }
             listing.lines.push(line.to_owned());
             return Ok(());
         }
-        if is_listing_fence(line) {
+        if let Some(comment_delim) = self.comment_delimiter.as_deref() {
+            if trimmed == comment_delim {
+                self.comment_delimiter = None;
+            }
+            return Ok(());
+        }
+        if is_comment_fence(trimmed) && ahead.iter().any(|l| l.trim() == trimmed) {
+            self.comment_delimiter = Some(trimmed.to_owned());
+            return Ok(());
+        }
+        if let Some((delimiter, is_literal)) = fence_delimiter(line) {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
+            let language = if is_literal {
+                self.pending_language = None;
+                None
+            } else {
+                self.pending_language.take()
+            };
             self.listing = Some(Listing {
-                language: self.pending_language.take(),
+                language,
+                delimiter,
+                is_literal,
                 line: line_no,
                 lines: Vec::new(),
             });
             return Ok(());
         }
+        if !self.in_table
+            && is_content_delimiter(trimmed)
+            && self.handle_content_delimiter(trimmed, ahead)?
+        {
+            return Ok(());
+        }
         if let Some(language) = source_attribute(line) {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
             self.pending_language = language;
             return Ok(());
         }
-
         if let Some(id) = anchor_line(line) {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
             self.pending_anchor = Some(id);
             return Ok(());
         }
+        if trimmed == "|===" || self.in_table {
+            return self.handle_table_line(line, line_no);
+        }
+        self.line_prose_and_blocks(line, trimmed, line_no)
+    }
 
-        // Table delimiter and rows.
+    /// Consume a closing content block delimiter or open a new one when a
+    /// matching delimiter appears later in the document.
+    fn handle_content_delimiter(
+        &mut self,
+        trimmed: &str,
+        ahead: &[&str],
+    ) -> Result<bool, ParseError> {
+        if self
+            .open_content_blocks
+            .last()
+            .is_some_and(|open| open == trimmed)
+        {
+            self.flush_list_item()?;
+            self.flush_paragraph()?;
+            self.open_content_blocks.pop();
+            self.pending_language = None;
+            self.caption = None;
+            return Ok(true);
+        }
+        if ahead.iter().any(|l| l.trim() == trimmed) {
+            self.flush_list_item()?;
+            self.flush_paragraph()?;
+            self.open_content_blocks.push(trimmed.to_owned());
+            self.pending_language = None;
+            self.caption = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Handle table start/end delimiters, rows, and multi-line cell continuations.
+    fn handle_table_line(&mut self, line: &str, line_no: u32) -> Result<(), ParseError> {
         if line.trim() == "|===" {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
             if self.in_table {
                 self.flush_row()?;
@@ -516,69 +497,50 @@ impl Walk<'_, '_> {
             })?;
             return Ok(());
         }
-        if self.in_table {
-            if let Some((lead, row)) = table_row(line) {
-                self.flush_row()?;
-                let is_header = self.table_row_index == 0;
-                let cells = self.row_cells(lead, row, is_header);
-                self.table_row_index += 1;
-                self.open_row = Some((is_header, cells));
-                return Ok(());
-            }
-            let text = line.trim();
-            if text.is_empty() {
-                // A blank line between rows is layout.
-                return Ok(());
-            }
-            // A line with no `|` continues the cell before it.
-            match self
-                .open_row
-                .as_mut()
-                .and_then(|(_, cells)| cells.last_mut())
-            {
-                Some(cell) => continue_cell(cell, text),
-                None => self.emitter.warn(
-                    pb::WarningCode::MalformedStructure,
-                    "text inside a |=== table before its first cell was dropped",
-                ),
-            }
+        if let Some((lead, row)) = table_row(line) {
+            self.flush_row()?;
+            let is_header = self.table_row_index == 0;
+            let cells = self.row_cells(lead, row, is_header);
+            self.table_row_index += 1;
+            self.open_row = Some((is_header, cells));
             return Ok(());
         }
+        let text = line.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        match self
+            .open_row
+            .as_mut()
+            .and_then(|(_, cells)| cells.last_mut())
+        {
+            Some(cell) => continue_cell(cell, text),
+            None => self.emitter.warn(
+                pb::WarningCode::MalformedStructure,
+                "text inside a |=== table before its first cell was dropped",
+            ),
+        }
+        Ok(())
+    }
 
+    /// Handle attributes, headings, lists, images, captions, and wrapped prose.
+    fn line_prose_and_blocks(
+        &mut self,
+        line: &str,
+        trimmed: &str,
+        line_no: u32,
+    ) -> Result<(), ParseError> {
         if attribute_entry(line).is_some() {
-            // Already in MarkupInfo.metadata from the prescan.
+            self.flush_list_item()?;
             return self.flush_paragraph();
         }
-
         if let Some((equals, text)) = heading(line) {
-            self.flush_paragraph()?;
-            let (label, level) = if equals == 1 {
-                if self.title_taken {
-                    (pb::BlockLabel::SectionHeader, Some(1))
-                } else {
-                    self.title_taken = true;
-                    (pb::BlockLabel::Title, None)
-                }
-            } else {
-                // docling's own level rule: `==` is level 1.
-                (
-                    pb::BlockLabel::SectionHeader,
-                    Some(u32::try_from(equals - 1).unwrap_or(u32::MAX)),
-                )
-            };
-            return self.emitter.text_block(Block {
-                label,
-                text,
-                level,
-                source_line: Some(line_no),
-                anchor_id: self.pending_anchor.take(),
-                ..Block::default()
-            });
+            return self.emit_atx_heading(equals, text, line_no);
         }
-
         if let Some((marker, enumerated, depth, text)) = list_item(line) {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
-            return self.emitter.text_block(Block {
+            self.open_list_item = Some(Block {
                 label: pb::BlockLabel::ListItem,
                 text,
                 enumerated,
@@ -588,59 +550,131 @@ impl Walk<'_, '_> {
                 anchor_id: self.pending_anchor.take(),
                 ..Block::default()
             });
+            return Ok(());
         }
-
         if let Some((path, alt)) = image_macro(line) {
+            return self.emit_image(path, alt, line_no);
+        }
+        if let Some(caption_text) = self.caption_line(line) {
+            self.flush_list_item()?;
+            self.caption = Some(caption_text);
+            return Ok(());
+        }
+        if trimmed == "+" {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
-            let caption = self.caption.take();
-            self.emitter.image(Image {
-                src: path,
-                alt,
-                source_line: Some(line_no),
-                ..Image::default()
-            })?;
-            if let Some(caption) = caption {
-                self.emitter.text_block(Block {
-                    label: pb::BlockLabel::Caption,
-                    text: caption,
-                    source_line: Some(line_no),
-                    ..Block::default()
-                })?;
-            }
             return Ok(());
         }
-
-        // `.Caption` — after the list branch, so `. item` and `.. item`
-        // stay list items. One line only.
-        if self.caption.is_none()
-            && self.paragraph.is_empty()
-            && let Some(text) = line.strip_prefix('.')
-            && !text.starts_with(['.', ' '])
-            && !text.trim().is_empty()
-        {
-            self.caption = Some(text.trim().to_owned());
-            return Ok(());
-        }
-
-        if line.trim().is_empty() {
+        if trimmed.is_empty() {
+            self.flush_list_item()?;
             self.flush_paragraph()?;
-            // A caption nothing consumed is still text the author wrote.
-            if let Some(caption) = self.caption.take() {
-                self.emitter.text_block(Block {
-                    label: pb::BlockLabel::Caption,
-                    text: caption,
-                    source_line: Some(line_no.saturating_sub(1)),
-                    ..Block::default()
-                })?;
+            return self.flush_orphan_caption(line_no);
+        }
+        if let Some(item) = self.open_list_item.as_mut() {
+            if trimmed.starts_with("//") {
+                return Ok(());
             }
+            if item.text.ends_with(" +") {
+                item.text.truncate(item.text.len() - 2);
+                item.text.push('\n');
+            } else {
+                item.text.push(' ');
+            }
+            item.text.push_str(trimmed);
             return Ok(());
         }
-
         if self.paragraph.is_empty() {
             self.paragraph_line = line_no;
         }
-        self.paragraph.push(line.trim().to_owned());
+        self.paragraph.push(trimmed.to_owned());
         Ok(())
+    }
+
+    fn emit_atx_heading(
+        &mut self,
+        equals: usize,
+        text: String,
+        line_no: u32,
+    ) -> Result<(), ParseError> {
+        self.flush_list_item()?;
+        self.flush_paragraph()?;
+        let (label, level) = if equals == 1 {
+            if self.title_taken {
+                (pb::BlockLabel::SectionHeader, Some(1))
+            } else {
+                self.title_taken = true;
+                (pb::BlockLabel::Title, None)
+            }
+        } else {
+            // docling's own level rule: `==` is level 1.
+            (
+                pb::BlockLabel::SectionHeader,
+                Some(u32::try_from(equals - 1).unwrap_or(u32::MAX)),
+            )
+        };
+        self.emitter.text_block(Block {
+            label,
+            text,
+            level,
+            source_line: Some(line_no),
+            anchor_id: self.pending_anchor.take(),
+            ..Block::default()
+        })
+    }
+
+    fn emit_image(&mut self, path: String, alt: String, line_no: u32) -> Result<(), ParseError> {
+        self.flush_list_item()?;
+        self.flush_paragraph()?;
+        let caption = self.caption.take();
+        self.emitter.image(Image {
+            src: path,
+            alt,
+            source_line: Some(line_no),
+            ..Image::default()
+        })?;
+        if let Some(caption) = caption {
+            self.emitter.text_block(Block {
+                label: pb::BlockLabel::Caption,
+                text: caption,
+                source_line: Some(line_no),
+                ..Block::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    fn caption_line(&self, line: &str) -> Option<String> {
+        if self.caption.is_some() || !self.paragraph.is_empty() {
+            return None;
+        }
+        let text = line.strip_prefix('.')?;
+        (!text.starts_with(['.', ' ']) && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    }
+
+    fn flush_orphan_caption(&mut self, line_no: u32) -> Result<(), ParseError> {
+        if let Some(caption) = self.caption.take() {
+            self.emitter.text_block(Block {
+                label: pb::BlockLabel::Caption,
+                text: caption,
+                source_line: Some(line_no.saturating_sub(1)),
+                ..Block::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Emit the open list item after taking any inline `[[id]]` anchors.
+    fn flush_list_item(&mut self) -> Result<(), ParseError> {
+        let Some(mut item) = self.open_list_item.take() else {
+            return Ok(());
+        };
+        let (text, spans) = take_anchors(&item.text);
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        item.text = text;
+        item.spans = spans;
+        self.emitter.text_block(item)
     }
 
     /// Send the row held open for continuation lines, if there is one.
@@ -761,12 +795,15 @@ impl Walk<'_, '_> {
     /// End of input: everything still open flushes, and a fence that never
     /// closed is said out loud.
     fn finish(&mut self) -> Result<(), ParseError> {
+        self.flush_list_item()?;
         self.flush_paragraph()?;
         if let Some(listing) = self.listing.take() {
-            self.emitter.warn(
-                pb::WarningCode::MalformedStructure,
-                "a ---- listing block was not closed; its content is kept as code",
-            );
+            let msg = if listing.is_literal {
+                "a .... literal block was not closed; its content is kept as code"
+            } else {
+                "a ---- listing block was not closed; its content is kept as code"
+            };
+            self.emitter.warn(pb::WarningCode::MalformedStructure, msg);
             self.emit_listing(listing)?;
         }
         if self.in_table {
@@ -786,188 +823,5 @@ impl Walk<'_, '_> {
             })?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn attribute_entries_parse_and_prose_colons_do_not() {
-        assert_eq!(
-            attribute_entry(":author: Ada Lovelace"),
-            Some(("author".to_owned(), "Ada Lovelace".to_owned()))
-        );
-        assert_eq!(
-            attribute_entry(":toc:"),
-            Some(("toc".to_owned(), String::new()))
-        );
-        assert_eq!(attribute_entry("not: an attribute"), None);
-        assert_eq!(attribute_entry(": bad :"), None);
-    }
-
-    #[test]
-    fn list_markers_carry_kind_and_marker_depth() {
-        assert_eq!(
-            list_item("* top"),
-            Some(("*".to_owned(), false, 1, "top".to_owned()))
-        );
-        assert_eq!(
-            list_item("** nested"),
-            Some(("**".to_owned(), false, 2, "nested".to_owned()))
-        );
-        assert_eq!(
-            list_item(". first"),
-            Some((".".to_owned(), true, 1, "first".to_owned()))
-        );
-        assert_eq!(
-            list_item("... deep"),
-            Some(("...".to_owned(), true, 3, "deep".to_owned()))
-        );
-        assert_eq!(
-            list_item("3. third"),
-            Some(("3.".to_owned(), true, 1, "third".to_owned()))
-        );
-        assert_eq!(
-            list_item("- dash"),
-            Some(("-".to_owned(), false, 1, "dash".to_owned()))
-        );
-        assert_eq!(list_item(".Caption line"), None, "no space, no item");
-        assert_eq!(list_item("*bold* text"), None);
-        assert_eq!(list_item("plain text"), None);
-    }
-
-    #[test]
-    fn headings_use_doclings_level_rule() {
-        assert_eq!(heading("= Title"), Some((1, "Title".to_owned())));
-        assert_eq!(heading("=== Deep"), Some((3, "Deep".to_owned())));
-        assert_eq!(heading("=no space"), None);
-        assert_eq!(heading("prose = prose"), None);
-    }
-
-    #[test]
-    fn image_macros_split_path_and_alt_from_geometry() {
-        assert_eq!(
-            image_macro("image::figs/a.png[The engine, width=200, height=100]"),
-            Some(("figs/a.png".to_owned(), "The engine".to_owned()))
-        );
-        assert_eq!(
-            image_macro("image::b.png[]"),
-            Some(("b.png".to_owned(), String::new()))
-        );
-        assert_eq!(image_macro("image:inline.png[x]"), None, "block form only");
-    }
-
-    #[test]
-    fn cell_specs_are_parsed_where_they_used_to_be_deleted() {
-        let (text, spec) = split_cell_spec("value 2+");
-        assert_eq!(text, "value");
-        let spec = spec.expect("a span factor");
-        assert_eq!(spec.column_span, 2, "the factor lands on the cell");
-        assert_eq!(spec.row_span, 1);
-
-        let (text, spec) = split_cell_spec("value 2.3+^.^h");
-        assert_eq!(text, "value");
-        let spec = spec.expect("spans, alignment and a style letter");
-        assert_eq!((spec.column_span, spec.row_span), (2, 3));
-        assert_eq!(spec.align, pb::Alignment::Center);
-        assert_eq!(spec.valign, pb::Alignment::Middle);
-        assert!(spec.is_header());
-
-        let (text, spec) = split_cell_spec("3*");
-        assert_eq!(text, "");
-        assert_eq!(spec.expect("a duplication factor").repeat, 3);
-    }
-
-    #[test]
-    fn prose_is_not_mistaken_for_a_specifier() {
-        for prose in ["Eth", "plain", "value 12", "value >x"] {
-            let (text, spec) = split_cell_spec(prose);
-            assert_eq!(text, prose, "{prose}");
-            assert!(spec.is_none(), "{prose}");
-        }
-    }
-
-    #[test]
-    fn a_multi_byte_whitespace_before_the_last_word_is_a_boundary_not_a_crash() {
-        for text in ["Nom\u{a0}complet", "fin\u{2003}", "\u{3000}mot"] {
-            let (prose, spec) = split_cell_spec(text);
-            assert!(spec.is_none(), "{text:?}: {spec:?}");
-            assert_eq!(prose, text.trim_end());
-        }
-        for text in ["Nom\u{a0}complet\u{a0}2+", "Nom\u{a0}complet\u{3000}2+"] {
-            let (prose, spec) = split_cell_spec(text);
-            assert_eq!(prose, "Nom\u{a0}complet");
-            assert_eq!(spec.expect("a span factor after the space").column_span, 2);
-        }
-    }
-
-    #[test]
-    fn a_row_may_open_with_a_specifier_instead_of_a_pipe() {
-        let (lead, row) = table_row("2+^|Spanning").expect("a row");
-        let lead = lead.expect("a leading specifier");
-        assert_eq!(lead.column_span, 2);
-        assert_eq!(lead.align, pb::Alignment::Center);
-        assert_eq!(row, "Spanning");
-
-        let (lead, row) = table_row("|Name |Role").expect("a row");
-        assert!(lead.is_none());
-        assert_eq!(row, "Name |Role");
-
-        assert!(table_row("layout between rows").is_none());
-    }
-
-    #[test]
-    fn an_anchor_line_is_recognized_and_prose_brackets_are_not() {
-        assert_eq!(anchor_line("[[intro]]").as_deref(), Some("intro"));
-        assert_eq!(
-            anchor_line("[[intro,Introduction générale]]").as_deref(),
-            Some("intro"),
-            "the reference text is not the name"
-        );
-        assert_eq!(anchor_line("  [[intro]]  ").as_deref(), Some("intro"));
-        assert_eq!(anchor_line("[[ ]]"), None);
-        assert_eq!(anchor_line("[[a b]]"), None);
-        assert_eq!(anchor_line("voir [[intro]] plus bas"), None);
-    }
-
-    #[test]
-    fn inline_anchors_come_out_of_the_text_at_the_position_they_stood() {
-        let (text, spans) = take_anchors("Le café [[goût]] est prêt [[fin]]");
-        assert_eq!(text, "Le café  est prêt ");
-        assert_eq!(spans.len(), 2);
-        let first = spans[0].range.expect("a range");
-        assert_eq!(
-            (first.start, first.end),
-            (8, 8),
-            "an anchor names a position, and the offsets count code points"
-        );
-        assert_eq!(spans[0].anchor_id.as_deref(), Some("goût"));
-        let second = spans[1].range.expect("a range");
-        assert_eq!((second.start, second.end), (18, 18));
-        assert_eq!(spans[1].anchor_id.as_deref(), Some("fin"));
-    }
-
-    #[test]
-    fn brackets_that_are_not_an_anchor_stay_in_the_text() {
-        let (text, spans) = take_anchors("un tableau [[1]] et [[a b]] et [[ouvert");
-        assert_eq!(text, "un tableau  et [[a b]] et [[ouvert");
-        assert_eq!(spans.len(), 1, "only the well-formed id is an anchor");
-        assert_eq!(spans[0].anchor_id.as_deref(), Some("1"));
-    }
-
-    #[test]
-    fn source_attributes_declare_the_language() {
-        assert_eq!(
-            source_attribute("[source,rust]"),
-            Some(Some("rust".to_owned()))
-        );
-        assert_eq!(
-            source_attribute("[source, python ]"),
-            Some(Some("python".to_owned()))
-        );
-        assert_eq!(source_attribute("[source]"), Some(None));
-        assert_eq!(source_attribute("[quote]"), None);
     }
 }

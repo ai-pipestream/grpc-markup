@@ -167,20 +167,20 @@ blocks, attribute entries, admonitions).
 |---|---|
 | `:name: value` attribute entries | `MarkupInfo.metadata`, gathered wherever they appear |
 | `= Title` | `BLOCK_LABEL_TITLE` (first; later ones level-1 headers) |
-| `== `..`====== ` | `BLOCK_LABEL_SECTION_HEADER` at marker length minus one |
+| `== `..`====== `, `Title\n-----` | `BLOCK_LABEL_SECTION_HEADER` at marker length minus one; hyphen-underlined setext title (length within 1) is level 1 outside delimited content blocks |
 | consecutive non-empty lines | one `BLOCK_LABEL_PARAGRAPH`, joined with spaces, flushed at a blank line |
 | `NOTE:` / `TIP:` / `IMPORTANT:` / `WARNING:` / `CAUTION:` paragraphs | `role: "admonition"` and the matching `admonition` kind, the label stripped |
-| `*`/`**`/`.`/`..`/`-`/`1.` items | `BLOCK_LABEL_LIST_ITEM`, nesting by marker repetition, `enumerated` for dot and numbered markers, marker verbatim |
+| `*`/`**`/`.`/`..`/`-`/`1.` items | `BLOCK_LABEL_LIST_ITEM`, nesting by marker repetition, `enumerated` for dot and numbered markers, marker verbatim; wrapped continuation lines stay in the item (`" +"` as `\n`), ended by blank lines, `+` continuations, or block delimiters |
 | `|===` blocks | streamed table; each row is a line whose cells split on `|`, with the cell specifier before each `|` honoured: `2+`/`2.3+` as `column_span`/`row_span`, `<`/`^`/`>` and their `.`-prefixed forms as `align`/`valign`, `3*` applying one specifier to the cells that follow, `h` marking a header cell and `e`/`s`/`m`/`l` putting a run over the cell text. A row may open with a specifier instead of a `|`. First row flagged as header; a preceding `.Caption` lands on `TableStart` |
-| `[source,lang]` + `----` fences | `BLOCK_LABEL_CODE`, verbatim, with the declared language; an unclosed fence keeps its content and warns `MALFORMED_STRUCTURE` |
+| `[source,lang]` + `-{4,}` or `\.{4,}` fences | `BLOCK_LABEL_CODE`, verbatim, closing only on matching delimiter length; `[source,lang]` declares `language` on listing fences, while `....` literal blocks have no language; an unclosed fence keeps its content and warns `MALFORMED_STRUCTURE` |
 | `[[id]]` / `[[id,reftext]]` | on its own line, the `anchor_id` of the block below it; inside a paragraph, taken out of the text and left as an empty-range anchor run at the position it stood. The reference text is not the name and is dropped: this plane has no slot for a phrase a renderer would substitute |
-| `image::path[alt, k=v]` | `ImageBlock` with the path verbatim (no `file:` URI rewriting — this service never dereferences); a pending `.Caption` follows as a `CAPTION` block |
+| `image::path[alt, k=v]` | `ImageBlock` with the path verbatim (no `file:` URI rewriting: this service never dereferences); a pending `.Caption` follows as a `CAPTION` block |
 
-Deliberately skipped where the format is richer than this fold: block
-quotes (`____`), sidebars (`****`), literal blocks (`....`),
+Deliberately skipped where the format is richer than this fold: structured
+container roles for delimited blocks (`--`, `====`, `****`, `____`, `++++`
+consume matched delimiters while keeping inner blocks flat),
 description lists, includes and conditional directives, inline
-formatting other than anchors, and comment lines (`//` lines join
-paragraphs as text). Two
+formatting other than anchors, and standalone paragraph comment handling (`//` lines are skipped inside wrapped list items, while matched `////` comment blocks are skipped). Two
 choices made deliberately, both kinder to the author: nesting follows
 marker depth (`**`) rather than leading indentation, and single-cell `|`
 rows inside `|===` are kept.
@@ -193,30 +193,31 @@ here, and the mapping covers the constructs below.
 
 | Source construct | Wire |
 |---|---|
-| preamble | skipped; `\title` surfaces as `MarkupInfo.title` and a `BLOCK_LABEL_TITLE` block, `\author`/`\date` as paragraphs with their macro name as `role` |
-| `\section` family | `BLOCK_LABEL_SECTION_HEADER` — levels: part/chapter/section 1, subsection 2, subsubsection 3, paragraph 4, subparagraph 5 |
-| text runs | paragraphs split at blank lines; `\textbf`, `\textit`, `\emph`, `\texttt`, `\underline` and `\textsc` leave the run they cover, `\cite`/`\citep`/`\citet` leave a citation reference per key, `\ref` a cross reference and `\eqref` an equation reference, `\href{u}{t}` and `\url{u}` a link run, `$..$` a math run keeping its TeX, `~` a space, `\%` and friends their character; `%` comments stripped |
+| preamble | skipped; `\title` surfaces as `MarkupInfo.title` and a `BLOCK_LABEL_TITLE` block, `\author` splits on `\and` with `\thanks`/`\altaffiliation` emitted right after each author, `\date` as a paragraph with `role: "date"` |
+| `\section` family | `BLOCK_LABEL_SECTION_HEADER`: levels are part/chapter/section 1, subsection 2, subsubsection 3, paragraph 4, subparagraph 5 |
+| text runs | paragraphs split at blank lines; `\textbf`, `\textit`, `\emph`, `\texttt`, `\underline` and `\textsc` leave the run they cover, `\cite`/`\citep`/`\citet` leave a citation reference per key (keeping `[post]` / `[pre][post]` notes outside the key span), `\ref` a cross reference and `\eqref` an equation reference, `\href{u}{t}` and `\url{u}` a link run, `$..$` and `\ensuremath{..}` math runs keeping their TeX, `~` a space, `\%` and friends their character; `%` comments stripped |
 | `\label` | the `anchor_id` of the block it follows (a heading, a caption, a formula) or of the paragraph it sits in. Inside a `figure` or `table` float it names the float: the picture's or the table's own `anchor_id`, never the caption beside it, because that is what a `\ref` to a figure means |
 | `\footnote` | a `FOOTNOTE` block whose `anchor_id` the marker run left in the interrupted paragraph points at |
 | `itemize`/`enumerate`/`description` | nested `BLOCK_LABEL_LIST_ITEM`s, `enumerated` for enumerate, description terms as `term: ` lead-ins |
-| `tabular` | table events: the preamble (`{|l|c|p{5cm}|}`) as the table's `columns`, `&` splits cells, `\\` ends rows, rules dropped, `\multicolumn` and `\multirow` as spans |
-| `verbatim`/`lstlisting`/`minted` | `BLOCK_LABEL_CODE`, verbatim, `[language=x]` as the declared language; `tikzpicture` as code declared `tikz` (no renderer here) |
+| `tabular` | table events: the preamble (`{|l|c|p{5cm}|}`) as the table's `columns`, `&` splits cells, `\\` ends rows, rules (`\hline`, `\cline`, `\cmidrule`, `\toprule`, `\midrule`, `\bottomrule`, `\specialrule`) dropped cleanly, `\multicolumn` and `\multirow` as spans |
+| `verbatim`/`lstlisting`/`minted` | `BLOCK_LABEL_CODE`, verbatim, `[language={[Dialect]Base}]` and `minted` `{language}` as the declared language; `tikzpicture` as code declared `tikz` (no renderer here) |
 | equation family, `$$..$$`, `\[..\]` | `BLOCK_LABEL_FORMULA` with `\label{...}` lifted into `anchor_id`; `$..$` stays inline as a math run |
 | `\includegraphics` | `ImageBlock`, path verbatim; `\caption` a `CAPTION` block; `\footnote`/`\marginpar` `FOOTNOTE` blocks |
 | `quote`/`quotation`/`verse` | `BLOCK_LABEL_QUOTE` paragraphs, nesting carried as `quote_depth` |
+| layout wrappers (`minipage`, `subfigure`, `subtable`, `wrapfigure`, `wraptable`, `adjustbox`, `adjustwidth`, `multicols`, `columns`, `column`, `spacing`, `otherlanguage`, `algorithmic`) | layout options consumed without leaking text; body flattened with zero unmapped-environment warnings |
 | `abstract`, theorems, `proof`, `thebibliography` | an `Abstract` header with `role: "abstract"`, a `Theorem.`-style lead paragraph with the environment as `role`, a `References` header plus one list item per `\bibitem`, its key the item's `anchor_id` |
 | unknown environments | descended into, one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` per environment name |
 | `\input`/`\include` | never read (diskless); one aggregated warning names the refusal |
 
-Zero-argument `\newcommand` macros expand one level: a use inside an
-expansion is not expanded again, so a self-referencing definition costs one
-pass. Every expansion in a parse draws on one budget of definition bytes
-(four times the input, at least 1 MiB); past it, later uses are left
-unexpanded with one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT`. Groups and
-environments nested deeper than 128 levels are read as plain text with the
-same warning, so no input can exhaust the reader's stack. Parameterized custom
-macros are deliberately not expanded (textual `#N` substitution would be
-guessing at the author's intent). Also
+Custom `\newcommand`, `\renewcommand`, `\providecommand` (`0..=9` arguments,
+including optional `[default]` on `#1`) and zero-argument `\def\name{body}`
+macros expand across text, headings, tables, and math using raw `#1..#9`
+source substitution, per-macro cycle protection (stopping recursive loops at
+one pass), and one byte budget of expanded bytes (four times the input, at
+least 1 MiB); past the budget, later uses stay unexpanded with one
+aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT`. Groups and environments nested
+deeper than 128 levels read as plain text with the same warning, so no input
+can exhaust the reader's stack. Delimited `\def` forms stay unexpanded. Also
 deliberate: theorem lead-ins are plain text with a `role`, never
 markdown-in-a-string; `\bibliography{file}` is consumed
 silently rather than leaking its filename as text; no `source_line` (the

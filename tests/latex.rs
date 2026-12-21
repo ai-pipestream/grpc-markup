@@ -695,3 +695,150 @@ Cell\footnote{Inside a cell.} & two \\
     assert_eq!(anchors.len(), 3, "each note has its own anchor: {notes:?}");
     assert!(!anchors.contains(""), "{notes:?}");
 }
+
+#[tokio::test]
+async fn author_footnotes_follow_each_author_5681() {
+    let latex = r"\documentclass{article}
+\author{Alice Smith\thanks{MIT Lab} \and Bob Jones\altaffiliation{CMU Institute}}
+\begin{document}
+Body paragraph.
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, options(pb::MarkupFormat::Latex)).await;
+    let ordered: Vec<(i32, &str, &str)> = common::text_blocks(&events)
+        .iter()
+        .map(|b| (b.label, b.role.as_str(), b.text.as_str()))
+        .collect();
+    assert_eq!(
+        ordered,
+        [
+            (pb::BlockLabel::Paragraph as i32, "author", "Alice Smith1"),
+            (pb::BlockLabel::Footnote as i32, "", "MIT Lab"),
+            (pb::BlockLabel::Paragraph as i32, "author", "Bob Jones2"),
+            (pb::BlockLabel::Footnote as i32, "", "CMU Institute"),
+            (pb::BlockLabel::Paragraph as i32, "", "Body paragraph."),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn layout_environments_drop_layout_arguments_and_keep_content_5832() {
+    let latex = r"\begin{document}
+\begin{minipage}[t][4cm][b]{0.5\textwidth}
+Inside minipage.
+\end{minipage}
+\begin{wrapfigure}{r}[1cm]{0.4\textwidth}
+Inside wrapfigure.
+\end{wrapfigure}
+\begin{adjustwidth}{1em}{2em}
+Inside adjustwidth.
+\end{adjustwidth}
+\begin{multicols}{2}
+Inside multicols.
+\end{multicols}
+\begin{otherlanguage}[variant=american]{english}
+Inside otherlanguage.
+\end{otherlanguage}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, options(pb::MarkupFormat::Latex)).await;
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        [
+            "Inside minipage.",
+            "Inside wrapfigure.",
+            "Inside adjustwidth.",
+            "Inside multicols.",
+            "Inside otherlanguage.",
+        ]
+    );
+    assert!(
+        status(&events).warnings.is_empty(),
+        "layout environments must not emit unmapped warnings: {:?}",
+        status(&events).warnings
+    );
+}
+
+#[tokio::test]
+async fn minted_and_lstlisting_languages_parse_with_dialects_and_braces_6012() {
+    let latex = r"\begin{document}
+\begin{minted}[linenos]{c++}
+
+int main() { return 0; }
+\end{minted}
+
+\begin{lstlisting}[caption={A, B}, language={[Sharp]C}]
+class Foo {}
+\end{lstlisting}
+
+\begin{lstlisting}[language={[Objective]C}]
+@interface Foo
+@end
+\end{lstlisting}
+
+\begin{lstlisting}[language={[Visual]Basic}]
+Dim x As Integer
+\end{lstlisting}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, options(pb::MarkupFormat::Latex)).await;
+    let code = blocks_labelled(&events, pb::BlockLabel::Code);
+    assert_eq!(code.len(), 4);
+    assert_eq!(code[0].language.as_deref(), Some("c++"));
+    assert_eq!(code[0].text, "int main() { return 0; }");
+    assert_eq!(code[1].language.as_deref(), Some("C#"));
+    assert_eq!(code[2].language.as_deref(), Some("ObjectiveC"));
+    assert_eq!(code[3].language.as_deref(), Some("VisualBasic"));
+}
+
+#[tokio::test]
+async fn custom_macros_expand_across_text_symbols_escapes_math_and_tabular_5192_5757_5630_5899() {
+    let latex = r"\documentclass{article}
+\def\gap{\hfill\medskip}
+\newcommand{\wrapped}{\gap}
+\newcommand{\id}[1]{#1}
+\newcommand{\greet}[2][Hello]{#1, #2!}
+\newcommand{\vect}[1]{\ensuremath{\mathbf{#1}}}
+\newcommand{\mysec}[1]{\section{#1}}
+\begin{document}
+\mysec{\id{Cost \& \%}}
+
+Paragraph one.
+
+\wrapped
+
+Paragraph two with \id{Path C:\textbackslash tmp.} and \id{Cost \textdollar 5 today.}
+and \greet% comment
+[Hi]{World} plus \greet{Reader} and \vect{\alpha}.
+
+\begin{tabular}{ll}
+\toprule
+A & B \\
+\cmidrule[0.5pt](lr){1-2}
+\id{100\%} & \id{\& ok} \\
+\bottomrule
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, options(pb::MarkupFormat::Latex)).await;
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::SectionHeader)),
+        ["Cost & %"]
+    );
+    let paragraphs = blocks_labelled(&events, pb::BlockLabel::Paragraph);
+    assert_eq!(
+        texts(&paragraphs),
+        [
+            "Paragraph one.",
+            "Paragraph two with Path C:\\tmp. and Cost $5 today. and Hi, World! plus Hello, Reader! and \\mathbf{\\alpha}.",
+        ]
+    );
+    let rows = table_rows(&events);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].cells[0].text, "100%");
+    assert_eq!(rows[1].cells[1].text, "& ok");
+}
