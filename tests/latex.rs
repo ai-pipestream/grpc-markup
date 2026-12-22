@@ -1264,3 +1264,234 @@ Between the lists.
         "document.proto ListItem.marker carries the printed number"
     );
 }
+
+#[tokio::test]
+async fn a_user_definition_wins_over_every_built_in_macro_in_flattened_text() {
+    let latex = r"\documentclass{article}
+\newcommand{\cref}[1]{Section~\ref{#1}}
+\newcommand{\citeauthor}[1]{#1 et al.}
+\renewcommand{\cite}[1]{(#1)}
+\renewcommand{\emph}[1]{*#1*}
+\renewcommand{\cellcolor}[2]{#2 on #1}
+\renewcommand{\multirow}[3]{#3 over #1}
+\renewcommand{\hfill}{FILL}
+\renewcommand{\setcounter}[2]{#1 is #2}
+\renewcommand{\par}{ PAR }
+\begin{document}
+\section{As in \cref{s}}
+
+\textbf{See \cref{s} here} and {\cref{t}}.
+
+word\footnote{See \cref{s}.}
+
+\setcounter{page}{4}, one\par two, \textbf{three\par four}.
+
+\begin{figure}\caption{As in \cref{s} above}\end{figure}
+
+\begin{tabular}{ll}
+\cref{s} & \citeauthor{Knuth} \\
+\cite{k} & \emph{e} \\
+\cellcolor{red}{x} & \multirow{2}{*}{y} \\
+a\hfill{}b & \setcounter{page}{4} \\
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let rows = table_rows(&events);
+    let cells: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            ["Section s", "Knuth et al."],
+            ["(k)", "*e*"],
+            ["x on red", "y over 2"],
+            ["aFILLb", "page is 4"],
+        ]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        [
+            "See Section s here and Section t.",
+            "word1",
+            "page is 4, one PAR two, three PAR four.",
+        ]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::SectionHeader)),
+        ["As in Section s"]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Footnote)),
+        ["See Section s."]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Caption)),
+        ["As in Section s above"]
+    );
+}
+
+#[tokio::test]
+async fn a_redefined_block_macro_keeps_the_text_of_its_argument() {
+    let latex = r"\documentclass{article}
+\renewcommand{\section}[1]{\subsection{#1}}
+\renewcommand{\subsubsection}{\@startsection{subsubsection}{3}{0pt}{1ex}{1ex}{}}
+\renewcommand{\label}[1]{\oldlabel{#1}}
+\renewcommand{\hline}{\noalign{\hrule height 1pt}}
+\renewcommand{\cline}[1]{\oldcline{#1}}
+\begin{document}
+\section{Renamed}\label{sec:r}
+
+\subsubsection{Restyled}
+
+\begin{tabular}{l}
+\hline
+a \\
+\cline{1-1}
+b \\
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::SectionHeader)),
+        ["Renamed"]
+    );
+    // A definition without parameters only restyles the heading; its TeX
+    // internals are not document text.
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["Restyled"]
+    );
+    // Neither a label nor a table rule prints, however it is redefined.
+    let rows = table_rows(&events);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].cells[0].text, "a");
+    assert_eq!(rows[1].cells[0].text, "b");
+}
+
+#[tokio::test]
+async fn enumerate_numbers_do_not_overflow_at_either_end() {
+    let client = client().await;
+    for (body, expected) in [
+        (
+            r"\begin{enumerate}[start=-2147483648]\item a \item b\end{enumerate}",
+            ["-2147483648.", "-2147483647."],
+        ),
+        (
+            r"\begin{enumerate}[start=2147483647]\item a \item b\end{enumerate}",
+            ["2147483647.", "2147483648."],
+        ),
+        (
+            r"\begin{enumerate}\setcounter{enumi}{-2147483648}\item a \item b\end{enumerate}",
+            ["-2147483647.", "-2147483646."],
+        ),
+        (
+            r"\begin{enumerate}\setcounter{enumi}{2147483647}\item a \item b\end{enumerate}",
+            ["2147483648.", "2147483649."],
+        ),
+        (
+            r"\begin{enumerate}[start=5]\item a \setcounter{enumi}{-2147483648}\end{enumerate}
+\begin{enumerate}[resume]\item b\end{enumerate}",
+            ["5.", "-2147483647."],
+        ),
+        (
+            r"\begin{enumerate}[start=5]\item a \setcounter{enumi}{2147483647}\end{enumerate}
+\begin{enumerate}[resume]\item b\end{enumerate}",
+            ["5.", "2147483648."],
+        ),
+    ] {
+        let latex = format!("\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let events = match parse(&client, &latex, with_document()).await {
+            Ok(events) => events,
+            Err(status) => panic!("{body}: {status:?}"),
+        };
+        assert_fold_ok(&events);
+        let items = blocks_labelled(&events, pb::BlockLabel::ListItem);
+        let markers: Vec<&str> = items
+            .iter()
+            .map(|item| item.marker.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(markers, expected, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn layout_macro_arguments_on_the_next_line_do_not_leak() {
+    let latex = r"\begin{document}
+a \setcounter{page}%
+{4} b \setcounter
+{page}
+{5} c \rowcolors%
+{2}
+{gray!10}%
+{white} d
+
+\begin{tabular}{ll}
+\rowcolor%
+{gray} \cellcolor
+{green}a & \cellcolor%
+{red}b \\
+\arrayrulecolor
+{blue} c & \doublerulesepcolor%
+{pink} d \\
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let rows = table_rows(&events);
+    let cells: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["a b c d"]
+    );
+    assert_eq!(cells, [["a", "b"], ["c", "d"]]);
+}
+
+#[tokio::test]
+async fn macros_that_forbid_a_break_do_not_add_a_space() {
+    let latex = r"\begin{document}
+high\nolinebreak-quality, foo\nolinebreak[4]bar, a\nopagebreak.
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["high-quality, foobar, a."]
+    );
+}
+
+#[tokio::test]
+async fn a_paragraph_break_with_no_text_before_it_keeps_the_label() {
+    let client = client().await;
+    for command in ["par", "newpage", "clearpage", "cleardoublepage"] {
+        let latex = format!(
+            "\\begin{{document}}\n\\label{{p:1}} \\{command} Hello world\n\nNext\n\\end{{document}}\n"
+        );
+        let events = parse_ok(&client, &latex, with_document()).await;
+        assert_fold_ok(&events);
+        let anchors: Vec<(&str, Option<&str>)> =
+            blocks_labelled(&events, pb::BlockLabel::Paragraph)
+                .iter()
+                .map(|block| (block.text.as_str(), block.anchor_id.as_deref()))
+                .collect();
+        assert_eq!(
+            anchors,
+            [("Hello world", Some("p:1")), ("Next", None)],
+            "\\{command}"
+        );
+    }
+}

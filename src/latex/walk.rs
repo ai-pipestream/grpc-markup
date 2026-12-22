@@ -10,7 +10,9 @@ use super::flatten::{clean_math, expand_math_raw, flatten_into, flatten_macro, f
 use super::macros::{Flattened, Macros};
 use super::parser::{Node, Parser};
 use super::table::emit_tabular;
-use super::vocab::{HEADINGS, MATH_ENVS, THEOREM_ENVS, is_paragraph_break, layout_env_spec};
+use super::vocab::{
+    HEADINGS, MATH_ENVS, THEOREM_ENVS, is_paragraph_break, is_structural, layout_env_spec,
+};
 
 /// The counter of each enumerate level; LaTeX allows four levels.
 const ENUMERATE_COUNTERS: [&str; 4] = ["enumi", "enumii", "enumiii", "enumiv"];
@@ -45,7 +47,7 @@ pub(super) struct Walk<'w, 'e> {
     pub(super) enumerate_depth: u32,
     /// Last printed number of the most recent enumerate at each level,
     /// which enumitem's `resume` continues.
-    pub(super) enumerate_last: [i32; 4],
+    pub(super) enumerate_last: [i64; 4],
 }
 
 impl Walk<'_, '_> {
@@ -146,22 +148,7 @@ impl Walk<'_, '_> {
         ctx: &Ctx,
         buffer: &mut Inline,
     ) -> Result<(), ParseError> {
-        if name == "label" {
-            if *claimed != Some(index)
-                && let Some(key) = label_key(args, &self.macros)
-            {
-                self.pending_anchor = Some(key);
-            }
-            return Ok(());
-        }
-        if is_paragraph_break(name) {
-            self.flush(buffer, ctx)?;
-            return Ok(());
-        }
-        if name == "setcounter" {
-            return Ok(());
-        }
-        if !self.is_structural(name) && self.macros.defs.contains_key(name) {
+        if self.macros.overrides(name) {
             if let Some(expanded) = self.macros.enter_expansion(name, raw_args) {
                 let sub_nodes =
                     Parser::with_custom(&expanded, Cancel::default(), &self.macros.defs)
@@ -175,7 +162,26 @@ impl Walk<'_, '_> {
             }
             return Ok(());
         }
-        if self.is_structural(name) {
+        if name == "label" {
+            if *claimed != Some(index)
+                && let Some(key) = label_key(args, &self.macros)
+            {
+                self.pending_anchor = Some(key);
+            }
+            return Ok(());
+        }
+        if is_paragraph_break(name) {
+            // With no text to end, TeX ignores the break, and a label
+            // before it still belongs to the text that follows.
+            if !buffer.is_empty() {
+                self.flush(buffer, ctx)?;
+            }
+            return Ok(());
+        }
+        if name == "setcounter" {
+            return Ok(());
+        }
+        if is_structural(name) {
             let found = label_after(nodes, index, &self.macros);
             *claimed = found.as_ref().map(|(_, at)| *at);
             let mut anchor = found.map(|(key, _)| key);
@@ -241,24 +247,6 @@ impl Walk<'_, '_> {
             }
         }
         Ok(())
-    }
-
-    /// True for macros that produce their own block rather than inline
-    /// text.
-    fn is_structural(&self, name: &str) -> bool {
-        HEADINGS.iter().any(|(heading, _)| *heading == name)
-            || matches!(
-                name,
-                "title"
-                    | "author"
-                    | "date"
-                    | "caption"
-                    | "footnote"
-                    | "marginpar"
-                    | "includegraphics"
-                    | "input"
-                    | "include"
-            )
     }
 
     /// One structural macro.
@@ -557,7 +545,7 @@ impl Walk<'_, '_> {
         };
         let marked = numbers
             .as_ref()
-            .is_some_and(|numbers| *numbers != (1..=numbers.len() as i32).collect::<Vec<_>>());
+            .is_some_and(|numbers| *numbers != (1..).take(numbers.len()).collect::<Vec<i64>>());
         if enumerated {
             self.enumerate_depth += 1;
         }
@@ -593,13 +581,14 @@ impl Walk<'_, '_> {
     }
 
     /// The numbers LaTeX prints for one enumerate, from `start`, `resume`
-    /// and `\setcounter` of this level's counter.
+    /// and `\setcounter` of this level's counter. The source writes 32-bit
+    /// numbers; counting on from one in 64 bits cannot overflow.
     fn enumerate_numbers(
         &mut self,
         options: Option<&str>,
         leading: &[Node],
         items: &[ListItem],
-    ) -> Vec<i32> {
+    ) -> Vec<i64> {
         let level = self.enumerate_depth.min(3) as usize;
         let mut counter = enumerate_start(options, self.enumerate_last[level]) - 1;
         apply_setcounter(
@@ -907,7 +896,7 @@ fn split_list_items(body: &[Node]) -> (Vec<Node>, Vec<ListItem>) {
 }
 
 /// The first number of an enumerate from enumitem `start` / `resume`.
-fn enumerate_start(options: Option<&str>, resume_from: i32) -> i32 {
+fn enumerate_start(options: Option<&str>, resume_from: i64) -> i64 {
     let mut start = 1;
     let Some(options) = options else {
         return start;
@@ -920,7 +909,7 @@ fn enumerate_start(options: Option<&str>, resume_from: i32) -> i32 {
             && key.trim().eq_ignore_ascii_case("start")
             && let Some(number) = parse_int(value)
         {
-            start = number;
+            start = i64::from(number);
         }
     }
     start
@@ -928,7 +917,7 @@ fn enumerate_start(options: Option<&str>, resume_from: i32) -> i32 {
 
 /// Apply `\setcounter{counter}{N}` found in `nodes` to `value`. Nested
 /// lists keep their own counters and are not descended into.
-fn apply_setcounter(nodes: &[Node], counter: &str, value: &mut i32, macros: &Macros) {
+fn apply_setcounter(nodes: &[Node], counter: &str, value: &mut i64, macros: &Macros) {
     for node in nodes {
         match node {
             Node::Macro { name, args, .. } if name == "setcounter" => {
@@ -943,7 +932,7 @@ fn apply_setcounter(nodes: &[Node], counter: &str, value: &mut i32, macros: &Mac
                     .map(|arg| flatten_nodes(arg, macros))
                     .and_then(|text| parse_int(&text))
                 {
-                    *value = number;
+                    *value = i64::from(number);
                 }
             }
             Node::Group(inner) => apply_setcounter(inner, counter, value, macros),

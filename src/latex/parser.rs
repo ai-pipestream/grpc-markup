@@ -58,6 +58,10 @@ pub(super) enum Sig {
     None,
     /// An optional `[..]` then `n` brace groups.
     Fixed(usize),
+    /// As [`Sig::Fixed`], for macros whose arguments are layout: a line end
+    /// or a comment before an argument does not end the call, because the
+    /// argument would then read as text.
+    Layout(usize),
     /// Up to two optional `[..]` note arguments then 1 brace group (`\cite`).
     Citation,
     /// Only an optional `[..]` (`\item`, `\toprule`, etc.).
@@ -84,9 +88,11 @@ pub(super) fn signature(name: &str) -> Sig {
         "toprule" | "midrule" | "bottomrule" | "item" => return Sig::OptOnly,
         "cline" | "cmidrule" => return Sig::Rule(1),
         "specialrule" => return Sig::Rule(3),
-        "href" | "textcolor" | "colorbox" | "setcounter" => return Sig::Fixed(2),
-        "multicolumn" | "multirow" | "rowcolors" => return Sig::Fixed(3),
-        "cellcolor" | "arrayrulecolor" | "doublerulesepcolor" => return Sig::Fixed(1),
+        "href" | "textcolor" | "colorbox" => return Sig::Fixed(2),
+        "multicolumn" | "multirow" => return Sig::Fixed(3),
+        "cellcolor" | "arrayrulecolor" | "doublerulesepcolor" => return Sig::Layout(1),
+        "setcounter" => return Sig::Layout(2),
+        "rowcolors" => return Sig::Layout(3),
         "rowcolor" => return Sig::RowColor,
         _ => {}
     }
@@ -396,6 +402,11 @@ impl<'t> Parser<'t> {
                 let args = self.take_braced_nodes(count);
                 (opt, None, args)
             }
+            Sig::Layout(count) => {
+                let opt = self.take_opt();
+                let args = self.take_layout_nodes(count);
+                (opt, None, args)
+            }
             Sig::Citation => {
                 let opt = self.take_opt();
                 let opt2 = if opt.is_some() { self.take_opt() } else { None };
@@ -417,7 +428,7 @@ impl<'t> Parser<'t> {
             }
             Sig::RowColor => {
                 let opt = self.take_opt();
-                let args = self.take_braced_nodes(1);
+                let args = self.take_layout_nodes(1);
                 let _ = self.take_opt();
                 let _ = self.take_opt();
                 (opt, None, args)
@@ -437,10 +448,19 @@ impl<'t> Parser<'t> {
     }
 
     fn take_braced_nodes(&mut self, count: usize) -> Vec<Vec<Node>> {
+        self.take_groups(count, Self::skip_ws)
+    }
+
+    /// Brace groups that may each follow a comment or one line end.
+    fn take_layout_nodes(&mut self, count: usize) -> Vec<Vec<Node>> {
+        self.take_groups(count, Self::skip_inline_arg_gap)
+    }
+
+    fn take_groups(&mut self, count: usize, skip_gap: fn(&mut Self)) -> Vec<Vec<Node>> {
         let mut args = Vec::new();
         for _ in 0..count {
             let saved = self.at;
-            self.skip_ws();
+            skip_gap(self);
             if self.text[self.at..].starts_with('{') {
                 self.at += 1;
                 args.push(self.group());

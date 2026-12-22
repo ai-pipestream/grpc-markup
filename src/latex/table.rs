@@ -51,9 +51,13 @@ pub(super) fn emit_tabular(
                         emitter.table_row(false, cells)?;
                     }
                 }
-                "multicolumn" => apply_span(&mut row.spans.0, args, macros, &mut row.cell),
-                "multirow" => apply_span(&mut row.spans.1, args, macros, &mut row.cell),
-                _ if is_table_rule(name) || is_table_color(name) => {}
+                "multicolumn" if !macros.overrides(name) => {
+                    apply_span(&mut row.spans.0, args, macros, &mut row.cell);
+                }
+                "multirow" if !macros.overrides(name) => {
+                    apply_span(&mut row.spans.1, args, macros, &mut row.cell);
+                }
+                _ if (is_table_rule(name) || is_table_color(name)) && !macros.overrides(name) => {}
                 _ => flatten_macro(
                     name,
                     opt.as_deref(),

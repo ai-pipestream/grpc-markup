@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::MAX_ENV_NAME;
+use super::vocab::{is_structural, is_table_rule};
 
 /// Upper bound in bytes when scanning an optional `[default]` or `[...]`
 /// argument so malformed inputs never trigger quadratic scans.
@@ -458,6 +459,23 @@ impl Macros {
     /// True when the document itself defines `name`.
     pub(super) fn defines(&self, name: &str) -> bool {
         self.defs.contains_key(name) || self.opaque.contains(name)
+    }
+
+    /// True when the document's definition of `name` replaces the built-in
+    /// reading. The reader captured the arguments of such a call for the
+    /// definition, so a built-in reading would find none and lose the text.
+    ///
+    /// Two kinds of name keep the built-in reading, because no text is lost
+    /// by it and the definition would print what is not document text:
+    /// `\label` and the table rules, which print nothing, and a block macro
+    /// redefined without parameters
+    /// (`\renewcommand{\section}{\@startsection...}`), which only restyles.
+    pub(super) fn overrides(&self, name: &str) -> bool {
+        self.defs.get(name).is_some_and(|spec| {
+            let prints_nothing = name == "label" || is_table_rule(name);
+            let restyles = is_structural(name) && spec.num_args == 0;
+            !prints_nothing && !restyles
+        })
     }
 
     /// Expand a custom macro call if defined, not already active, within

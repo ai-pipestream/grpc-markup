@@ -264,14 +264,13 @@ pub(super) const SPACES: &[&str] = &[
 
 /// Macros that stand in for a word break even when the source has no
 /// space on either side. Their arguments, if any, are layout and are
-/// discarded with the command.
+/// discarded with the command. `\nolinebreak` and `\nopagebreak` are not
+/// among them: they forbid a break and print nothing.
 pub(super) const WORD_SEPARATORS: &[&str] = &[
     "hspace",
     "hskip",
     "linebreak",
-    "nolinebreak",
     "pagebreak",
-    "nopagebreak",
     "smallskip",
     "medskip",
     "bigskip",
@@ -287,6 +286,23 @@ pub(super) const PARAGRAPH_BREAKS: &[&str] = &["par", "newpage", "clearpage", "c
 /// True when flattening `name` must leave a word break behind.
 pub(super) fn is_word_separator(name: &str) -> bool {
     WORD_SEPARATORS.contains(&name) || PARAGRAPH_BREAKS.contains(&name)
+}
+
+/// True for macros that produce their own block rather than inline text.
+pub(super) fn is_structural(name: &str) -> bool {
+    HEADINGS.iter().any(|(heading, _)| *heading == name)
+        || matches!(
+            name,
+            "title"
+                | "author"
+                | "date"
+                | "caption"
+                | "footnote"
+                | "marginpar"
+                | "includegraphics"
+                | "input"
+                | "include"
+        )
 }
 
 /// True when the walk should flush the current paragraph at `name`.

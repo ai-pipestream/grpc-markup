@@ -92,11 +92,15 @@ pub(super) fn flatten_macro(
     depth: usize,
     out: &mut Inline,
 ) {
+    // The document's own definition of a name comes before the kernel's.
+    if macros.overrides(name) {
+        flatten_custom_or_unknown(name, args, raw_args, macros, depth, out);
+        return;
+    }
     if ESCAPED.contains(&name) {
         out.push(name);
         return;
     }
-    // The document's own definition of a name comes before the kernel's.
     if !macros.defines(name) {
         if let Some(accent) = accent_named(name) {
             flatten_accent(accent, name, args, macros, depth, out);
