@@ -26,6 +26,20 @@ pub(super) struct CustomMacro {
     pub(super) body: String,
 }
 
+impl CustomMacro {
+    /// True when a call to `name` is read as the built-in macro although
+    /// the document redefines it. Only `\label` and the table rules are:
+    /// they print nothing, but a label still names its block and a rule
+    /// still has arguments to drop. A definition that takes other arguments
+    /// than the built-in macro is captured, or they would read as text.
+    pub(super) fn reads_as_built_in(&self, name: &str) -> bool {
+        let braced = self
+            .num_args
+            .saturating_sub(u8::from(self.opt_default.is_some()));
+        (name == "label" && braced <= 1) || (is_table_rule(name) && self.num_args == 0)
+    }
+}
+
 /// Remove unescaped LaTeX `%` line comments from `raw`, keeping `\%` intact.
 pub(super) fn strip_latex_comments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());

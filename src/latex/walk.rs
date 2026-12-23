@@ -2,6 +2,8 @@
 
 //! Structural walk over LaTeX AST nodes emitting gRPC stream events.
 
+use std::collections::HashMap;
+
 use crate::parse::{Block, Cancel, Emitter, Image, ParseError};
 use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
@@ -48,6 +50,8 @@ pub(super) struct Walk<'w, 'e> {
     /// Last printed number of the most recent enumerate at each level,
     /// which enumitem's `resume` continues.
     pub(super) enumerate_last: [i64; 4],
+    /// Last printed number of each enumitem series, by name.
+    pub(super) enumerate_series: HashMap<String, i64>,
 }
 
 impl Walk<'_, '_> {
@@ -74,7 +78,7 @@ impl Walk<'_, '_> {
                         buffer.push(first);
                     }
                     for part in parts {
-                        self.flush(buffer, ctx)?;
+                        self.end_paragraph(buffer, ctx)?;
                         buffer.push(part);
                     }
                 }
@@ -171,12 +175,7 @@ impl Walk<'_, '_> {
             return Ok(());
         }
         if is_paragraph_break(name) {
-            // With no text to end, TeX ignores the break, and a label
-            // before it still belongs to the text that follows.
-            if !buffer.is_empty() {
-                self.flush(buffer, ctx)?;
-            }
-            return Ok(());
+            return self.end_paragraph(buffer, ctx);
         }
         if name == "setcounter" {
             return Ok(());
@@ -495,7 +494,7 @@ impl Walk<'_, '_> {
             .filter(|text| !text.is_empty());
         let text = if proof {
             match note {
-                Some(note) if note.ends_with('.') => note,
+                Some(note) if ends_in_punctuation(&note) => note,
                 Some(note) => format!("{note}."),
                 None => "Proof.".to_owned(),
             }
@@ -590,7 +589,8 @@ impl Walk<'_, '_> {
         items: &[ListItem],
     ) -> Vec<i64> {
         let level = self.enumerate_depth.min(3) as usize;
-        let mut counter = enumerate_start(options, self.enumerate_last[level]) - 1;
+        let mut counter =
+            enumerate_start(options, self.enumerate_last[level], &self.enumerate_series) - 1;
         apply_setcounter(
             leading,
             ENUMERATE_COUNTERS[level],
@@ -609,6 +609,9 @@ impl Walk<'_, '_> {
             );
         }
         self.enumerate_last[level] = counter;
+        for name in enumerate_series(options) {
+            self.enumerate_series.insert(name.to_owned(), counter);
+        }
         numbers
     }
 
@@ -661,6 +664,16 @@ impl Walk<'_, '_> {
             anchor_id: key,
             ..Block::default()
         })
+    }
+
+    /// End the paragraph at a blank line or `\par`. With no text to end,
+    /// TeX ignores the break, and a label before it still belongs to the
+    /// text that follows.
+    fn end_paragraph(&mut self, buffer: &mut Inline, ctx: &Ctx) -> Result<(), ParseError> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        self.flush(buffer, ctx)
     }
 
     /// Flush the inline buffer as one block, labelled by context.
@@ -895,8 +908,34 @@ fn split_list_items(body: &[Node]) -> (Vec<Node>, Vec<ListItem>) {
     (leading, items)
 }
 
+/// True when a proof note closes with its own punctuation, quotes aside, so
+/// it gets no full stop. A theorem note is closed by its bracket instead.
+fn ends_in_punctuation(note: &str) -> bool {
+    note.trim_end_matches(['\'', '"', '’', '”', '»'])
+        .ends_with(['.', '!', '?', ':', ';', ',', '…', '。', '！', '？', '：'])
+}
+
+/// The enumitem series an enumerate starts (`series=x`) or continues
+/// (`resume=x`, `resume*=x`), whose last number later lists resume.
+fn enumerate_series(options: Option<&str>) -> Vec<&str> {
+    let mut names = Vec::new();
+    for entry in split_top_level_commas(options.unwrap_or_default()) {
+        if let Some((key, name)) = entry.split_once('=')
+            && matches!(key.trim(), "series" | "resume" | "resume*")
+        {
+            names.push(series_name(name));
+        }
+    }
+    names
+}
+
+/// A series name without the blanks and braces around it.
+fn series_name(raw: &str) -> &str {
+    raw.trim().trim_matches(['{', '}']).trim()
+}
+
 /// The first number of an enumerate from enumitem `start` / `resume`.
-fn enumerate_start(options: Option<&str>, resume_from: i64) -> i64 {
+fn enumerate_start(options: Option<&str>, resume_from: i64, series: &HashMap<String, i64>) -> i64 {
     let mut start = 1;
     let Some(options) = options else {
         return start;
@@ -910,6 +949,10 @@ fn enumerate_start(options: Option<&str>, resume_from: i64) -> i64 {
             && let Some(number) = parse_int(value)
         {
             start = i64::from(number);
+        } else if let Some((key, name)) = entry.split_once('=')
+            && matches!(key.trim(), "resume" | "resume*")
+        {
+            start = series.get(series_name(name)).map_or(1, |last| last + 1);
         }
     }
     start
