@@ -380,7 +380,19 @@ pub(super) const THEOREM_ENVS: &[&str] = &[
 ];
 
 /// Environments whose body is kept verbatim as code.
-pub(super) const VERBATIM_ENVS: &[&str] = &["verbatim", "lstlisting", "minted"];
+pub(super) const VERBATIM_ENVS: &[&str] = &[
+    "verbatim",
+    "lstlisting",
+    "minted",
+    "Verbatim",
+    "BVerbatim",
+    "LVerbatim",
+    "spverbatim",
+    "Sinput",
+    "Soutput",
+    "CodeInput",
+    "CodeOutput",
+];
 
 /// Table rule macros dropped inside `tabular` and in body text.
 pub(super) const TABLE_RULES: &[&str] = &[
@@ -684,7 +696,6 @@ pub(super) const LITERAL_ARGS: &[&str] = &[
     "nolinkurl",
     "path",
     "doi",
-    "eprint",
     "detokenize",
     "code",
     "mintinline",

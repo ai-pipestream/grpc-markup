@@ -129,19 +129,17 @@ impl Parser<'_> {
         }
     }
 
-    /// The code of `\verb|..|` or `\lstinline[..]{..}`, on one line.
+    /// The code of `\verb|..|`, `\Verb[..]|..|` or `\lstinline[..]{..}`, on
+    /// one line.
     pub(super) fn take_verb(&mut self, name: &str) -> Option<String> {
         let saved = self.at;
-        if name == "lstinline" {
+        let options = name != "verb" && name != "verb*";
+        if options {
             let _ = self.take_opt();
         }
         let rest = &self.text[self.at..];
         let open = rest.chars().next()?;
-        let close = if open == '{' && name == "lstinline" {
-            '}'
-        } else {
-            open
-        };
+        let close = if open == '{' && options { '}' } else { open };
         let body = &rest[open.len_utf8()..];
         let end = code_end(body, close);
         let Some(end) = end.filter(|_| !open.is_whitespace()) else {

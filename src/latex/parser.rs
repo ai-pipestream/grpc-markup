@@ -19,7 +19,10 @@ use super::vocab::{
 use super::{CANCEL_STRIDE, MAX_ENV_NAME, MAX_NESTING};
 
 mod args;
+mod code;
 mod conditionals;
+
+use code::Code;
 
 /// The characters [`Parser::nodes`] does not read as plain text. All are
 /// ASCII, so the text between two of them is whole characters.
@@ -40,9 +43,9 @@ pub(super) enum Node {
     /// A character run, comments stripped.
     Text(String),
     /// A character run with alignment tabs: each `&` is a cell boundary in
-    /// a table and a break in running text. In an argument it is text, since
-    /// a macro this reader does not know may take an address or code. One
-    /// node for the run keeps large tables small.
+    /// a table and text elsewhere, since a macro or an environment this
+    /// reader does not know may hold an address or code. One node for the
+    /// run keeps large tables small.
     Cells(String),
     /// A `{...}` group.
     Group(Vec<Node>),
@@ -183,6 +186,10 @@ pub(super) struct Parser<'t> {
     pub(super) literal: bool,
     /// The conditionals `\newif` declares, collected when first asked for.
     declared_ifs: Option<HashSet<&'t str>>,
+    /// The code environments the document declares, once one is asked for.
+    declared_code: Option<HashMap<String, Code>>,
+    /// The sign that starts and ends code after a `\MakeShortVerb`.
+    short_verb: Option<u8>,
     /// Scans for the end of an `\iffalse` that found none.
     failed_scans: u8,
     pub(super) flattened: u64,
@@ -213,6 +220,8 @@ impl<'t> Parser<'t> {
             tabbing: 0,
             literal: false,
             declared_ifs: None,
+            declared_code: None,
+            short_verb: None,
             failed_scans: 0,
             flattened: 0,
             no_brace_from: usize::MAX,
@@ -249,6 +258,16 @@ impl<'t> Parser<'t> {
             }
             let rest = &self.text[self.at..];
             let c = rest.chars().next().expect("at is on a char boundary");
+            if self.short_verb.is_some_and(|sign| char::from(sign) == c) {
+                if let Some(code) = self.short_code() {
+                    flush_run(&mut run, &mut tabs, &mut nodes);
+                    nodes.push(code);
+                } else {
+                    run.push(c);
+                    self.at += 1;
+                }
+                continue;
+            }
             match c {
                 '%' => {
                     let line_end = rest.find('\n').map_or(self.text.len(), |n| self.at + n);
@@ -297,9 +316,10 @@ impl<'t> Parser<'t> {
                 }
                 _ => {
                     let first = c.len_utf8();
+                    let sign = self.short_verb.unwrap_or(b'%');
                     let plain = rest.as_bytes()[first..]
                         .iter()
-                        .take_while(|byte| !READ_APART.contains(byte))
+                        .take_while(|byte| !READ_APART.contains(byte) && **byte != sign)
                         .count();
                     run.push_str(&rest[..first + plain]);
                     self.at += first + plain;
@@ -455,15 +475,24 @@ impl<'t> Parser<'t> {
             }
             "verb" | "verb*" | "lstinline" => {
                 if let Some(code) = self.take_verb(&name) {
-                    return Some(Node::Macro {
-                        name: "verb".to_owned(),
-                        opt: None,
-                        opt2: None,
-                        args: Vec::new(),
-                        raw_args: vec![code],
-                        shows: Shows::default(),
-                    });
+                    return Some(code::verb(code));
                 }
+            }
+            _ if self.custom_macros.contains_key(name.trim_end_matches('*')) => {}
+            "Verb" | "Verb*" => {
+                if let Some(code) = self.take_verb(&name) {
+                    return Some(code::verb(code));
+                }
+            }
+            "url" | "path" | "nolinkurl" | "mintinline" => {
+                if let Some(node) = self.delimited_argument(&name) {
+                    return Some(node);
+                }
+            }
+            "MakeShortVerb" | "MakeShortVerb*" | "DefineShortVerb" | "DeleteShortVerb"
+            | "UndefineShortVerb" => {
+                self.short_verb(name.trim_end_matches('*'));
+                return None;
             }
             _ => {}
         }
@@ -711,7 +740,9 @@ impl<'t> Parser<'t> {
             self.flattened += 1;
             return None;
         }
-        if VERBATIM_ENVS.contains(&base) || MATH_ENVS.contains(&base) || base == "tikzpicture" {
+        let code = self.code_environment(base, opt.as_deref());
+        if matches!(code, Some(Code::Raw(_))) || MATH_ENVS.contains(&base) || base == "tikzpicture"
+        {
             let marker = format!("\\end{{{name}}}");
             let start = self.at;
             let end = self.text[self.at..]
@@ -719,6 +750,14 @@ impl<'t> Parser<'t> {
                 .map_or(self.text.len(), |n| self.at + n);
             let raw = self.text[start..end].to_owned();
             self.at = (end + marker.len()).min(self.text.len());
+            let (name, arg) = match code {
+                // One of the document is named like what it is made of.
+                Some(Code::Raw(Some(language))) => ("minted".to_owned(), Some(language)),
+                Some(Code::Raw(None)) if !VERBATIM_ENVS.contains(&base) => {
+                    ("verbatim".to_owned(), arg)
+                }
+                _ => (name, arg),
+            };
             return Some(Node::Environment {
                 shows: Shows::in_environment(&name, &[]),
                 name,
@@ -732,7 +771,10 @@ impl<'t> Parser<'t> {
         self.depth += 1;
         let tabbing = usize::from(base == "tabbing");
         self.tabbing += tabbing;
+        let outer = self.literal;
+        self.literal |= matches!(code, Some(Code::WithCommands));
         let body = self.nodes(Some(&name));
+        self.literal = outer;
         self.tabbing -= tabbing;
         self.depth -= 1;
         if self.text[self.at..].starts_with("\\end") {

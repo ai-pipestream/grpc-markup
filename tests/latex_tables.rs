@@ -146,9 +146,9 @@ async fn a_macro_that_holds_a_whole_row_makes_its_cells() {
 }
 
 #[tokio::test]
-async fn an_alignment_tab_outside_a_table_is_a_break_and_not_text() {
+async fn an_ampersand_outside_a_table_is_text() {
     let events = body("\\begin{gridlike}{lr}\nleft & right\n\\end{gridlike}\n\nAT\\&T").await;
-    assert_eq!(paragraphs(&events), ["lr left right", "AT&T"]);
+    assert_eq!(paragraphs(&events), ["lr left & right", "AT&T"]);
 }
 
 /// Rows and columns.

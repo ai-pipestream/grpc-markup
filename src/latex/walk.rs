@@ -16,7 +16,7 @@ use super::macros::{Flattened, Macros, scan_balanced_brace};
 use super::parser::Node;
 use super::shows::Shows;
 use super::vocab::{
-    HEADINGS, MATH_ENVS, TABULAR_ENVS, THEOREM_ENVS, float_env, front_matter_role,
+    HEADINGS, MATH_ENVS, TABULAR_ENVS, THEOREM_ENVS, VERBATIM_ENVS, float_env, front_matter_role,
     is_paragraph_break, is_picture, is_structural, layout_env_spec, takes_a_name,
 };
 
@@ -91,13 +91,14 @@ impl Walk<'_, '_> {
         let mut claimed: Option<usize> = None;
         for (index, node) in nodes.iter().enumerate() {
             match node {
-                Node::Text(text) => self.running_text(text, buffer, ctx)?,
-                Node::Cells(cells) => {
-                    for (at, text) in cells.split('&').enumerate() {
-                        if at > 0 {
-                            buffer.space();
-                        }
-                        self.running_text(text, buffer, ctx)?;
+                Node::Text(text) | Node::Cells(text) => {
+                    let mut parts = text.split("\n\n");
+                    if let Some(first) = parts.next() {
+                        buffer.push(first);
+                    }
+                    for part in parts {
+                        self.end_paragraph(buffer, ctx)?;
+                        buffer.push(part);
                     }
                 }
                 Node::Group(inner) => {
@@ -159,24 +160,6 @@ impl Walk<'_, '_> {
                     self.emit_flattened_notes()?;
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// Text of a paragraph, or of several with blank lines between them.
-    fn running_text(
-        &mut self,
-        text: &str,
-        buffer: &mut Inline,
-        ctx: &Ctx,
-    ) -> Result<(), ParseError> {
-        let mut parts = text.split("\n\n");
-        if let Some(first) = parts.next() {
-            buffer.push(first);
-        }
-        for part in parts {
-            self.end_paragraph(buffer, ctx)?;
-            buffer.push(part);
         }
         Ok(())
     }
@@ -531,7 +514,10 @@ impl Walk<'_, '_> {
             "itemize" | "compactitem" | "asparaitem" | "inparaitem" | "description"
             | "compactdesc" | "asparadesc" | "inparadesc" => self.list(body, false, None, ctx),
             _ if TABULAR_ENVS.contains(&base) => self.tabular(body),
-            "verbatim" | "lstlisting" | "minted" => self.emit_code_env(base, opt, arg, raw),
+            // One with commands in it has a parsed body instead.
+            _ if VERBATIM_ENVS.contains(&base) && body.is_empty() => {
+                self.emit_code_env(base, opt, arg, raw)
+            }
             "tikzpicture" => self.emit_tikz_env(raw),
             "thebibliography" => {
                 self.emitter.text_block(Block {

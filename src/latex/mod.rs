@@ -40,7 +40,8 @@
 //!   its `{width}` (and optional `[pos]`) before the column spec. The empty
 //!   cells under a `\multirow` are not cells. A `longtable` is read as its
 //!   first page prints it.
-//! - `verbatim` / `lstlisting` / `minted` keep their body verbatim as
+//! - `verbatim` / `lstlisting` / `minted` and the other code environments,
+//!   those the document declares included, keep their body verbatim as
 //!   `BLOCK_LABEL_CODE` (a `[language=x]` option declares the language);
 //!   `tikzpicture` keeps its source as code declared `tikz`.
 //! - `equation` and its display-math family, `$$..$$` and `\[..\]` are

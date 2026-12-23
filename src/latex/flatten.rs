@@ -55,7 +55,17 @@ fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline)
             }
             Node::Environment { name, body, .. } => {
                 if TABULAR_ENVS.contains(&name.trim_end_matches('*')) {
-                    flatten_into(tabular_cells(body), macros, depth, out);
+                    // Its cells become words of the text around it.
+                    for node in tabular_cells(body) {
+                        if let Node::Cells(cells) = node {
+                            for text in cells.split('&') {
+                                out.push(text);
+                                out.space();
+                            }
+                        } else {
+                            flatten_into(std::slice::from_ref(node), macros, depth, out);
+                        }
+                    }
                 } else {
                     flatten_into(body, macros, depth, out);
                 }
@@ -204,12 +214,16 @@ pub(super) fn flatten_macro(
                 flatten_into(arg, macros, depth, out);
             }
         }
-        // The arguments before the last are geometry or a language; what
-        // follows a front matter macro inside other text is a word of its own.
-        _ if box_spec(name).is_some()
-            || LITERAL_ARGS.contains(&name)
-            || matches!(name, "multicolumn" | "multirow") =>
-        {
+        _ if LITERAL_ARGS.contains(&name) => {
+            // An argument before it is the language.
+            if let Some(arg) = args.last() {
+                let outer = macros.literal.replace(true);
+                flatten_into(arg, macros, depth, out);
+                macros.literal.set(outer);
+            }
+        }
+        // The arguments before the last are geometry; what follows a front matter macro inside other text is a word of its own.
+        _ if box_spec(name).is_some() || matches!(name, "multicolumn" | "multirow") => {
             if let Some(arg) = args.last() {
                 flatten_into(arg, macros, depth, out);
             }
