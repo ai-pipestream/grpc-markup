@@ -29,10 +29,11 @@ pub(in crate::latex) struct Float {
     pub(super) label: Option<String>,
     figures: Queue,
     tables: Queue,
-    /// The captions that name neither kind.
-    others: Vec<Caption>,
-    /// What each caption the walk will step over names, in order.
-    ahead: VecDeque<Target>,
+    /// The captions that name neither kind, in order.
+    others: VecDeque<Caption>,
+    /// Each caption the walk will step over: its claim, its order and what
+    /// it names.
+    ahead: VecDeque<(usize, Option<(usize, Target)>)>,
 }
 
 /// The captions of one kind, and how far the walk is in them.
@@ -155,6 +156,9 @@ impl Float {
             FloatKind::Figure => shows.has(Shows::PICTURE),
             FloatKind::Table => shows.has(Shows::TABLE),
         };
+        if shown(kind) && shown(kind.other()) {
+            lifted.tell_kinds_apart();
+        }
         // A float that shows only the other kind is that kind.
         let target = |kind: FloatKind| match (shown(kind), shown(kind.other())) {
             (true, _) => Target::Kind(kind),
@@ -174,23 +178,24 @@ impl Float {
         };
         let mut figures = VecDeque::new();
         let mut tables = VecDeque::new();
-        let mut others = Vec::new();
-        let steps = std::mem::take(&mut lifted.steps);
-        let ahead = steps
-            .into_iter()
-            .map(|kind| kind.map_or(Target::Nothing, named))
-            .collect();
+        let mut others = VecDeque::new();
+        let mut targets = Vec::with_capacity(lifted.captions.len());
         for caption in std::mem::take(&mut lifted.captions) {
-            if caption.role.is_some() {
-                others.push(caption);
-                continue;
-            }
-            match named(caption.kind) {
+            let target = match caption.role {
+                Some(_) => Target::Nothing,
+                None => named(caption.kind),
+            };
+            targets.push(target);
+            match target {
                 Target::Kind(FloatKind::Figure) => figures.push_back(caption),
                 Target::Kind(FloatKind::Table) => tables.push_back(caption),
-                Target::Any | Target::Nothing => others.push(caption),
+                Target::Any | Target::Nothing => others.push_back(caption),
             }
         }
+        let ahead = std::mem::take(&mut lifted.steps)
+            .into_iter()
+            .map(|(claim, order)| (claim, order.map(|order| (order, targets[order]))))
+            .collect();
         Self {
             kind,
             part,
@@ -210,11 +215,25 @@ impl Float {
         }
     }
 
-    /// The walk steps over the next caption the float has read.
-    pub(super) fn step_over_caption(&mut self) {
-        if let Some(Target::Kind(kind)) = self.ahead.pop_front() {
+    /// The walk steps over the caption of `claim`, which the float has read.
+    /// Returns it when it names nothing the float shows.
+    pub(super) fn step_over_caption(&mut self, claim: usize) -> Option<Caption> {
+        // Those before it stood where the walk does not come by.
+        let at = self.ahead.iter().position(|(step, _)| *step == claim)?;
+        let (order, target) = self.ahead.drain(..=at).next_back()?.1?;
+        if let Target::Kind(kind) = target {
             self.queue(kind).pace.caption();
+            return None;
         }
+        let at = self
+            .others
+            .binary_search_by_key(&order, |caption| caption.order)
+            .ok()?;
+        let mut caption = self.others.remove(at)?;
+        if target == Target::Any && caption.label.is_none() {
+            caption.label = self.label.take();
+        }
+        Some(caption)
     }
 
     /// The captions the next item of `kind` takes.
@@ -225,7 +244,7 @@ impl Float {
                 .into_iter()
                 .partition(|caption| caption.role.is_some());
             self.others = left;
-            claimed
+            claimed.into()
         } else {
             self.queue(kind).claim()
         }
@@ -238,10 +257,30 @@ impl Float {
 
     /// The captions nothing took, in the order of the source, and the label.
     pub(super) fn finish(self) -> (Vec<Caption>, Option<String>) {
-        let mut left = self.others;
+        let mut left = Vec::from(self.others);
         left.extend(self.figures.captions);
         left.extend(self.tables.captions);
         left.sort_by_key(|caption| caption.order);
         (left, self.label)
+    }
+}
+
+impl Lifted {
+    /// In a float with pictures and tables and as many captions as both
+    /// together, none stating its type, each caption is of the kind
+    /// of the item it goes with.
+    fn tell_kinds_apart(&mut self) {
+        let items = self.tokens.iter().filter_map(|token| match token {
+            Token::Item(kind) => Some(*kind),
+            Token::Caption(_) => None,
+        });
+        if self.captions.iter().any(|caption| caption.stated)
+            || items.clone().count() != self.captions.len()
+        {
+            return;
+        }
+        for (caption, kind) in self.captions.iter_mut().zip(items) {
+            caption.kind = kind;
+        }
     }
 }

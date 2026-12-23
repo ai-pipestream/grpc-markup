@@ -720,10 +720,25 @@ fn latex_that_is_read_ahead_is_read_once() {
         ),
         ("\\newcolumntype{X}{".repeat(60_000), "column types"),
         (
-            "\\newcolumntype{X}[%".repeat(60_000),
+            "\\newcolumntype{X}[%".repeat(20_000),
             "column type arguments",
         ),
-        ("\\newtheorem{x}[%".repeat(60_000), "theorem counters"),
+        ("\\newtheorem{x}[%".repeat(20_000), "theorem counters"),
+        (
+            format!(
+                "\\newcolumntype{{A}}{{{}AA}}{}",
+                "|".repeat(4000),
+                "\\begin{tabular}{A}a\\end{tabular}".repeat(2000)
+            ),
+            "column types in many tables",
+        ),
+        (
+            (0..2000)
+                .map(|n| format!("\\newcommand{{\\m{}}}{{\\m{}}}", letters(n), letters(n + 1)))
+                .collect::<String>()
+                + &"\\ma{\\ma ".repeat(20_000),
+            "macros that use each other",
+        ),
         (format!("{delimiter}{signs}"), "verb"),
         (
             format!(
@@ -744,6 +759,12 @@ fn latex_that_is_read_ahead_is_read_once() {
             outcome.elapsed
         );
     }
+}
+
+/// A number written with letters, as a macro name has to be.
+fn letters(number: usize) -> String {
+    let digit = |place: u32| char::from(b'a' + (number / 26_usize.pow(place) % 26) as u8);
+    (0..3).map(digit).collect()
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::parse::Cancel;
 
 use super::parser::{Node, Parser};
+use super::shows::Shows;
 use super::table::ColumnTypes;
 use super::vocab::{MATH_ENVS, VERBATIM_ENVS, is_structural, is_table_rule};
 use super::{MAX_ENV_NAME, MAX_NESTING};
@@ -17,7 +18,7 @@ use super::{MAX_ENV_NAME, MAX_NESTING};
 pub(super) const MAX_OPT_BYTES: usize = 4096;
 
 /// Maximum nesting depth for chained custom macro expansions.
-const MAX_MACRO_DEPTH: usize = 16;
+pub(super) const MAX_MACRO_DEPTH: usize = 16;
 
 /// A parsed `\newcommand`, `\renewcommand`, `\providecommand`, or zero-arg `\def`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub(super) struct CustomMacro {
     pub(super) opt_default: Option<String>,
     /// Raw LaTeX replacement body with `%` line comments stripped.
     pub(super) body: String,
+    /// The pictures and tables a call makes, its arguments aside.
+    pub(super) shows: Shows,
 }
 
 impl CustomMacro {
@@ -279,6 +282,7 @@ fn scan_newcommand_keyword(
                     num_args,
                     opt_default,
                     body: strip_latex_comments(raw_body),
+                    shows: Shows::default(),
                 },
             );
         }
@@ -537,6 +541,7 @@ fn scan_def_commands(
                 num_args: 0,
                 opt_default: None,
                 body: strip_latex_comments(raw_body),
+                shows: Shows::default(),
             },
         );
         rest = after_body;
@@ -678,6 +683,11 @@ impl Unmapped {
     }
 }
 
+/// What tells a list of nodes from every other one while both are there.
+pub(super) fn address<T>(list: &[T]) -> usize {
+    list.as_ptr().addr()
+}
+
 impl Macros {
     pub(super) fn with_opaque(
         defs: HashMap<String, CustomMacro>,
@@ -703,15 +713,15 @@ impl Macros {
 
     /// Mark a list of nodes as read, and return what [`Self::release`] takes.
     pub(super) fn claim<T>(&self, list: &[T]) -> usize {
-        let address = list.as_ptr().addr();
-        self.claims.borrow_mut().insert(address);
-        address
+        let claim = address(list);
+        self.claims.borrow_mut().insert(claim);
+        claim
     }
 
     /// True for a list of nodes a float around it has read. An empty list
     /// has no address of its own and is never one.
     pub(super) fn is_claimed<T>(&self, list: &[T]) -> bool {
-        !list.is_empty() && self.claims.borrow().contains(&list.as_ptr().addr())
+        !list.is_empty() && self.claims.borrow().contains(&address(list))
     }
 
     pub(super) fn release(&self, claims: &[usize]) {

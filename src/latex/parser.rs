@@ -468,13 +468,14 @@ impl<'t> Parser<'t> {
             .cloned()
         {
             let raw_args = self.take_custom_args(spec.num_args, spec.opt_default.as_deref());
+            let shows = Shows::in_custom(&spec, &raw_args, self.custom_macros);
             return Some(Node::Macro {
                 name: base.to_owned(),
                 opt: None,
                 opt2: None,
                 args: Vec::new(),
                 raw_args,
-                shows: Shows::in_macro(base, &[]),
+                shows,
             });
         }
         if base == "ensuremath" {

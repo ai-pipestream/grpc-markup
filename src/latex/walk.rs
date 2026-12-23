@@ -201,8 +201,7 @@ impl Walk<'_, '_> {
             return Ok(());
         }
         if matches!(name, "caption" | "captionof") && self.macros.is_claimed(args) {
-            self.step_over_caption();
-            return Ok(());
+            return self.step_over_caption(args, buffer, ctx);
         }
         if is_paragraph_break(name) {
             return self.end_paragraph(buffer, ctx);
@@ -663,7 +662,7 @@ impl Walk<'_, '_> {
     }
 
     /// Flush the inline buffer as one block, labelled by context.
-    fn flush(&mut self, buffer: &mut Inline, ctx: &Ctx) -> Result<(), ParseError> {
+    pub(super) fn flush(&mut self, buffer: &mut Inline, ctx: &Ctx) -> Result<(), ParseError> {
         let hyperlink = buffer.hyperlink();
         let (text, spans) = buffer.take();
         if text.is_empty() {

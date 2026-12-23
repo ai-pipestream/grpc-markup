@@ -5,7 +5,10 @@
 mod common;
 
 use common::latex::{body, captions, paragraphs};
-use common::{blocks_labelled, client, images, options, parse_ok, table_starts, texts};
+use common::{
+    blocks_labelled, client, images, options, parse_ok, table_rows, table_starts, text_blocks,
+    texts,
+};
 use grpc_markup::proto::v1 as pb;
 
 #[tokio::test]
@@ -497,10 +500,197 @@ async fn a_captionof_another_type_leaves_the_picture_to_its_caption() {
     let (pictures, tables) = captions(&events);
     assert_eq!(pictures, [["Shown"]]);
     assert_eq!(tables, [Vec::<String>::new()]);
-    assert_eq!(anchors(&events), (vec!["fig"], vec!["", "code", "tab"]));
+    assert_eq!(anchors(&events), (vec!["fig"], vec!["code", "", "tab"]));
     assert_eq!(
         roles(&events),
-        [("", "Shown"), ("listing", "Code"), ("algorithm", "Steps")]
+        [("listing", "Code"), ("", "Shown"), ("algorithm", "Steps")]
             .map(|(role, text)| (role.to_owned(), text.to_owned()))
     );
+}
+
+/// Every table as its caption and its anchor.
+fn tables_of(events: &[pb::ParseMarkupResponse]) -> Vec<(String, String)> {
+    table_starts(events)
+        .iter()
+        .map(|table| {
+            (
+                table.caption.clone().unwrap_or_default(),
+                table.anchor_id.clone().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_picture_a_macro_makes_takes_the_caption_it_stands_at() {
+    const MACROS: &str = r"\newcommand{\img}[1]{\includegraphics[width=3cm]{#1}}
+\newcommand{\wide}[1]{\img{#1}}
+\newcommand{\framed}[1]{\textbf{x}#1}
+\newcommand{\tbl}[1]{\begin{tabular}{l}#1\end{tabular}}
+\newcommand{\plain}{\\includegraphics}
+";
+    let (a, b) = (r"\caption{A}\label{a}", r"\caption{B}\label{b}");
+    let piece = |inner: &str| format!(r"\begin{{minipage}}{{3cm}}{inner}\end{{minipage}}");
+    for float in [
+        format!(r"\img{{a}}{a}\img{{b}}{b}"),
+        format!(r"{a}\wide{{a}}{b}\wide{{b}}"),
+        format!(r"\includegraphics{{a}}{a}\img{{b}}{b}"),
+        format!(r"\framed{{\includegraphics{{a}}}}{a}\framed{{\img{{b}}}}{b}"),
+        format!(r"\plain{{}}\img{{a}}{a}\img{{b}}{b}"),
+        piece(&format!(r"\img{{a}}{a}")) + &piece(&format!(r"\img{{b}}{b}")),
+    ] {
+        let events = body(&format!(r"{MACROS}\begin{{figure}}{float}\end{{figure}}")).await;
+        assert_eq!(captions(&events).0, [["A"], ["B"]], "{float}");
+        assert_eq!(anchors(&events).0, ["a", "b"], "{float}");
+        assert!(roles(&events).iter().all(|(role, _)| role.is_empty()));
+    }
+    let expected = [("A", "a"), ("B", "b")].map(|(c, l)| (c.to_owned(), l.to_owned()));
+    let tables = body(&format!(
+        r"{MACROS}\begin{{table}}{a}\tbl{{x}}{b}\tbl{{y}}\end{{table}}"
+    ))
+    .await;
+    assert_eq!(tables_of(&tables), expected);
+    // Each kind has its own, and a legend leaves the caption to the picture.
+    let both = body(
+        &(MACROS.to_owned()
+            + r"\begin{center}\img{a}\captionof{figure}{A}\label{a}
+\begin{tabular}{l}x\end{tabular}\captionof{table}{B}\label{b}\end{center}
+\begin{figure}\img{c}\begin{tabular}{l}legend\end{tabular}\caption{C}\label{c}\end{figure}
+\begin{figure}\tbl{\img{d}}\caption{D}\label{d}\end{figure}"),
+    )
+    .await;
+    assert_eq!(captions(&both).0, [["A"], ["C"]]);
+    assert_eq!(anchors(&both).0, ["a", "c"]);
+    assert_eq!(
+        tables_of(&both),
+        [("B", "b"), ("", ""), ("D", "d")].map(|(c, l)| (c.to_owned(), l.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn the_label_of_a_whole_table_survives_those_of_its_parts() {
+    let part = |name: &str| {
+        format!(
+            r"\begin{{subtable}}{{3cm}}\begin{{tabular}}{{l}}1\end{{tabular}}\caption{{{0}}}\label{{{1}}}\end{{subtable}}",
+            name.to_uppercase(),
+            name
+        )
+    };
+    let whole = r"\caption{W}\label{w}";
+    let long = r"\begin{longtable}{l}\caption{A}\label{a}\\ 1 \\ \end{longtable}";
+    let boxed = r"\subfloat[A\label{a}]{\begin{tabular}{l}1\end{tabular}}";
+    for (float, tables) in [
+        (format!("{}{}{whole}", part("a"), part("b")), 2),
+        (format!("{whole}{}{}", part("a"), part("b")), 2),
+        (
+            format!(r"\label{{w}}{}{}\caption{{W}}", part("a"), part("b")),
+            2,
+        ),
+        (format!("{long}{whole}"), 1),
+        (format!("{boxed}{whole}"), 1),
+    ] {
+        let events = body(&format!(r"\begin{{table}}{float}\end{{table}}")).await;
+        let expected = [("A", "a"), ("B", "b")].map(|(c, l)| (c.to_owned(), l.to_owned()));
+        assert_eq!(tables_of(&events), expected[..tables], "{float}");
+        assert_eq!(
+            roles(&events),
+            [("table".to_owned(), "W".to_owned())],
+            "{float}"
+        );
+        assert_eq!(anchors(&events).1, ["w"], "{float}");
+    }
+}
+
+#[tokio::test]
+async fn the_caption_of_a_part_in_a_cell_is_kept() {
+    let events = body(
+        r"\begin{figure}\begin{tabular}{ccc}
+\subfloat[Loss \emph{over} time]{\includegraphics{loss}} & \subfigure[List][Accuracy]{\includegraphics{acc}}
+& \subcaptionbox[List]{Speed}{\includegraphics{speed}}
+\end{tabular}\caption{Training curves}\end{figure}",
+    )
+    .await;
+    let cells: Vec<String> = table_rows(&events)[0]
+        .cells
+        .iter()
+        .map(|cell| cell.text.clone())
+        .collect();
+    assert_eq!(
+        cells,
+        ["Loss over time loss", "Accuracy acc", "Speed speed"]
+    );
+}
+
+#[tokio::test]
+async fn captions_of_unstated_kind_go_with_pictures_and_tables_in_order() {
+    let grid = r"\begin{tabular}{cc}\includegraphics{x}&\includegraphics{y}\end{tabular}";
+    for float in ["figure", "table"] {
+        let events = body(&format!(
+            r"\begin{{{float}}}{grid}\caption{{A}}\label{{a}}
+\includegraphics{{b}}\caption{{B}}\label{{b}}\end{{{float}}}"
+        ))
+        .await;
+        assert_eq!(
+            tables_of(&events),
+            [("A".to_owned(), "a".to_owned())],
+            "{float}"
+        );
+        assert_eq!(captions(&events).0, [["B"]], "{float}");
+        assert_eq!(anchors(&events), (vec!["b"], vec![""]), "{float}");
+    }
+}
+
+/// The text of every block with text, in order.
+fn in_order(events: &[pb::ParseMarkupResponse]) -> Vec<(pb::BlockLabel, String)> {
+    text_blocks(events)
+        .iter()
+        .map(|block| (block.label(), block.text.trim().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_caption_nothing_takes_stands_where_it_is_written() {
+    let drawing = |name: &str| format!("\\begin{{verbatim}}\n{name}\n\\end{{verbatim}}");
+    for (open, close) in [
+        ("", ""),
+        (r"\begin{minipage}{3cm}", r"\end{minipage}"),
+        (r"\begin{center}", r"\end{center}"),
+    ] {
+        let events = body(&format!(
+            r"\begin{{figure}}{open}{}\caption{{A}}\label{{a}}{close}
+{open}{}\caption{{B}}{close}\label{{b}}\end{{figure}}",
+            drawing("one"),
+            drawing("two"),
+        ))
+        .await;
+        assert_eq!(
+            in_order(&events),
+            [
+                (pb::BlockLabel::Code, "one"),
+                (pb::BlockLabel::Caption, "A"),
+                (pb::BlockLabel::Code, "two"),
+                (pb::BlockLabel::Caption, "B"),
+            ]
+            .map(|(label, text)| (label, text.to_owned())),
+            "{open}"
+        );
+        assert_eq!(anchors(&events).1, ["a", "b"], "{open}");
+    }
+    let listing = body(&format!(
+        r"\begin{{figure}}Before\captionof{{algorithm}}{{Steps}}\label{{s}}{}
+\includegraphics{{p}}\caption{{Shown}}\label{{p}}\end{{figure}}",
+        drawing("code")
+    ))
+    .await;
+    assert_eq!(
+        in_order(&listing),
+        [
+            (pb::BlockLabel::Paragraph, "Before"),
+            (pb::BlockLabel::Caption, "Steps"),
+            (pb::BlockLabel::Code, "code"),
+            (pb::BlockLabel::Caption, "Shown"),
+        ]
+        .map(|(label, text)| (label, text.to_owned()))
+    );
+    assert_eq!(anchors(&listing), (vec!["p"], vec!["s", ""]));
 }

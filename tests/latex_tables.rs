@@ -277,6 +277,10 @@ async fn every_column_type_of_a_preamble_is_a_column() {
         ),
         (">{$}c<{$}>{\\bfseries}r", vec![plain(Center), plain(Right)]),
         (
+            ">{\\bfseries\\centering\\arraybackslash}p{3cm}p{2cm}>{\\RaggedLeft}X",
+            vec![wide(Center, "3cm"), wide(Justify, "2cm"), plain(Right)],
+        ),
+        (
             "S[table-format=2.1]D{.}{,}{2}w{r}{2cm}",
             vec![plain(Unspecified), plain(Unspecified), wide(Right, "2cm")],
         ),
@@ -397,8 +401,8 @@ async fn a_column_type_of_the_document_is_what_it_stands_for() {
         ("lIrIc", vec![Left, Right, Center]),
         ("l.L{2cm}", vec![Left, Unspecified, Left]),
         ("Zr", vec![Left, Left, Right]),
-        ("P{3cm}cR{1cm}", vec![Justify, Center, Justify]),
-        ("*{2}{Y|}c", vec![Justify, Justify, Center]),
+        ("P{3cm}cR{1cm}", vec![Left, Center, Right]),
+        ("*{2}{Y|}rX", vec![Center, Center, Right, Justify]),
         ("lV{3}r", vec![Left, Right]),
         ("lV{3cm}r", vec![Left, Unspecified, Right]),
         ("c:{x}c", vec![Center, Center]),

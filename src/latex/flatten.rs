@@ -214,6 +214,15 @@ pub(super) fn flatten_macro(
         }
         _ if front_matter_role(name).is_some() || SUB_FLOATS.contains(&name) => {
             out.space();
+            // `\subfloat[caption]{..}`; the option of `\subcaptionbox` is
+            // for the list of figures.
+            if let Some(caption) = opt
+                && SUB_FLOATS.contains(&name)
+                && name != "subcaptionbox"
+            {
+                flatten_into(&macros.parse(caption), macros, depth, out);
+                out.space();
+            }
             for arg in args {
                 flatten_into(arg, macros, depth, out);
                 out.space();

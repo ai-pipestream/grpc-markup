@@ -101,7 +101,7 @@ pub(super) fn emit_tabular(
 ) -> Result<(), ParseError> {
     table.columns = parts
         .spec
-        .map(|spec| column_specs(spec, &macros.columns))
+        .map(|spec| column_specs(spec, macros))
         .unwrap_or_default();
     let one_column = table.columns.len() == 1;
     emitter.table_start(table)?;
@@ -230,9 +230,10 @@ pub(super) fn collect_column_types(text: &str) -> ColumnTypes {
 /// are not columns and are skipped. A type the document declares is read as
 /// the preamble it stands for, which may hold several columns or none. Any
 /// other letter is a column, since packages (`X`, `L`, `S`) define theirs.
-pub(super) fn column_specs(spec: &[Node], types: &ColumnTypes) -> Vec<pb::ColumnSpec> {
+pub(super) fn column_specs(spec: &[Node], macros: &Macros) -> Vec<pb::ColumnSpec> {
     let mut reader = PreambleReader {
-        types,
+        macros,
+        aligned: None,
         expansions: MAX_PREAMBLE_EXPANSIONS,
         depth: 0,
         columns: Vec::new(),
@@ -254,7 +255,9 @@ const MAX_PREAMBLE_DEPTH: usize = 16;
 const MAX_PREAMBLE_BYTES: usize = 4096;
 
 struct PreambleReader<'m> {
-    types: &'m ColumnTypes,
+    macros: &'m Macros,
+    /// What a `>{\raggedright}` makes of the next column.
+    aligned: Option<pb::Alignment>,
     expansions: usize,
     depth: usize,
     columns: Vec<pb::ColumnSpec>,
@@ -272,7 +275,11 @@ impl PreambleReader<'_> {
                 continue;
             }
             match c {
-                '@' | '>' | '<' | '!' => {
+                '>' => {
+                    let decorator = next_group(&mut text).unwrap_or_default();
+                    self.aligned = alignment_in(decorator).or(self.aligned);
+                }
+                '@' | '<' | '!' => {
                     next_group(&mut text);
                 }
                 '*' => {
@@ -299,7 +306,13 @@ impl PreambleReader<'_> {
                 'V' if starts_with_number(text) => {
                     next_group(&mut text);
                 }
-                c if c.is_ascii_alphabetic() => self.columns.push(column(c, &mut text)),
+                c if c.is_ascii_alphabetic() => {
+                    let mut column = column(c, &mut text);
+                    if let Some(align) = self.aligned.take() {
+                        column.align = align as i32;
+                    }
+                    self.columns.push(column);
+                }
                 _ => {}
             }
         }
@@ -307,7 +320,8 @@ impl PreambleReader<'_> {
 
     /// Read what a type of the document stands for; false when `c` is none.
     fn expand(&mut self, c: char, text: &mut &str) -> bool {
-        let Some((count, preamble)) = self.types.get(&c) else {
+        let macros = self.macros;
+        let Some((count, preamble)) = macros.columns.get(&c) else {
             return false;
         };
         if self.expansions == 0 || self.depth >= MAX_PREAMBLE_DEPTH {
@@ -316,16 +330,37 @@ impl PreambleReader<'_> {
         let arguments: Vec<String> = (0..*count)
             .map_while(|_| next_group(text).map(str::to_owned))
             .collect();
-        let expanded = substitute_macro_body(preamble, &arguments);
-        if expanded.len() > MAX_PREAMBLE_BYTES {
+        // No longer than this, so that nothing long is put together first.
+        let longest = arguments.iter().map(String::len).max().unwrap_or(0);
+        let bound = longest
+            .saturating_mul(preamble.matches('#').count())
+            .saturating_add(preamble.len());
+        // The tables of a document share what its macros may expand to.
+        if bound > MAX_PREAMBLE_BYTES || !macros.spend(bound.max(1)) {
+            self.expansions = 0;
             return false;
         }
+        let expanded = substitute_macro_body(preamble, &arguments);
         self.expansions -= 1;
         self.depth += 1;
         self.read(&expanded);
         self.depth -= 1;
         true
     }
+}
+
+/// How the text of a column is set that `decorator` opens.
+fn alignment_in(decorator: &str) -> Option<pb::Alignment> {
+    decorator.split('\\').skip(1).find_map(|part| {
+        let letters = part.bytes().take_while(u8::is_ascii_alphabetic).count();
+        match &part[..letters] {
+            "raggedright" | "RaggedRight" => Some(pb::Alignment::Left),
+            "centering" | "Centering" => Some(pb::Alignment::Center),
+            "raggedleft" | "RaggedLeft" => Some(pb::Alignment::Right),
+            "justifying" => Some(pb::Alignment::Justify),
+            _ => None,
+        }
+    })
 }
 
 /// True for a group that holds a number and no unit.

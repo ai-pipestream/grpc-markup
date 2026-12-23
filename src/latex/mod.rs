@@ -104,6 +104,7 @@ use macros::{
     inline_delimiters,
 };
 use parser::{Node, Parser};
+use shows::sum_up_definitions;
 use table::collect_column_types;
 use vocab::front_matter_role;
 use walk::{Ctx, Walk};
@@ -134,6 +135,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut definitions = HashMap::new();
     let mut opaque = HashSet::new();
     collect_newcommands(text, &mut definitions, &mut opaque);
+    sum_up_definitions(&mut definitions);
 
     // Only the body: the preamble holds the definitions themselves.
     let start = text.find("\\begin{document}").unwrap_or(0);
