@@ -3,37 +3,41 @@
 //! Code, which LaTeX prints as it is written: the environments and the
 //! inline forms of the packages, and those a document declares.
 
-use std::collections::HashMap;
-
 use super::{Node, Parser, simple_macro};
-use crate::latex::macros::{code_end, scan_balanced_brace, scan_balanced_bracket};
+use crate::latex::macros::{
+    code_end, scan_balanced_brace, scan_balanced_bracket, skip_ws_and_comments,
+};
 use crate::latex::shows::Shows;
 use crate::latex::vocab::VERBATIM_ENVS;
 
 /// Code environments in which commands still work, so that only the
 /// characters are read as written.
-const CODE_WITH_COMMANDS: &[&str] = &["alltt", "code", "semiverbatim", "Highlighting"];
+const WITH_COMMANDS: &[&str] = &[
+    "alltt",
+    "code",
+    "semiverbatim",
+    "Highlighting",
+    "sphinxVerbatim",
+    "sphinxVerbatimintable",
+];
+
+/// The name the nodes of all of these have.
+pub(in crate::latex) const CODE_WITH_COMMANDS: &str = "alltt";
 
 /// The option of a `Verbatim`, as `commandchars=\\\{\}`, that turns the
 /// commands in it on.
 const COMMANDS_ON: &str = "commandchars";
 
-/// The macros that declare a code environment, all as `[..]{name}`. That of
-/// `\newminted` is `[name]{language}`, and its name the language and `code`.
-const DECLARATIONS: &[&str] = &[
-    "\\lstnewenvironment",
-    "\\DefineVerbatimEnvironment",
-    "\\newtcblisting",
-    MINTED,
-];
-const MINTED: &str = "\\newminted";
+/// The macro that declares one as `[name]{language}`, its name otherwise the
+/// language and `code`. The others are all `[..]{name}`.
+const MINTED: &str = "newminted";
 
 /// How far behind a declaration its name is looked for, so that many of
 /// them with no end do not each read the rest of the document.
 const MAX_DECLARATION: usize = 1024;
 
-/// The signs inline code stands between. A letter, a blank or a bracket is
-/// more likely the text behind a macro without an argument.
+/// The signs an address stands between when not in braces. A letter, a blank
+/// or a bracket is more likely the text behind a macro without an argument.
 const DELIMITERS: &[char] = &['|', '!', '+', '"', '/', '@', '='];
 
 /// How the body of a code environment is read.
@@ -48,22 +52,61 @@ pub(super) enum Code {
 impl Parser<'_> {
     /// How the environment `base` is read; `None` when it holds no code.
     pub(super) fn code_environment(&mut self, base: &str, opt: Option<&str>) -> Option<Code> {
-        if CODE_WITH_COMMANDS.contains(&base) {
+        if WITH_COMMANDS.contains(&base) {
             return Some(Code::WithCommands);
         }
         let code = if VERBATIM_ENVS.contains(&base) {
             Code::Raw(None)
         } else {
-            let text = self.text;
-            let declared = self
-                .declared_code
-                .get_or_insert_with(|| declared_environments(text));
-            declared.get(base)?.clone()
+            self.declared_code.get(base)?.clone()
         };
-        if opt.is_some_and(|opt| opt.contains(COMMANDS_ON)) {
+        if opt.is_some_and(turns_commands_on) {
             return Some(Code::WithCommands);
         }
         Some(code)
+    }
+
+    /// Note the code environment that the macro `name` at the cursor declares.
+    /// Its arguments are left to be read like those of any macro.
+    pub(super) fn declare_code(&mut self, name: &str) {
+        let after = &self.text[self.at..];
+        let window = (0..=MAX_DECLARATION.min(after.len()))
+            .rev()
+            .find(|at| after.is_char_boundary(*at))
+            .unwrap_or(0);
+        let after = skip_ws_and_comments(&after[..window]);
+        let (opt, after) = match scan_balanced_bracket(after) {
+            Some((opt, after)) => (Some(opt), skip_ws_and_comments(after)),
+            None => (None, after),
+        };
+        let Some((argument, rest)) = scan_balanced_brace(after) else {
+            return;
+        };
+        let argument = argument.trim();
+        let (environment, code) = if name == MINTED {
+            let environment =
+                opt.map_or_else(|| format!("{argument}code"), |opt| opt.trim().into());
+            (environment, Code::Raw(Some(argument.to_owned())))
+        } else if states_commands(rest) {
+            (argument.to_owned(), Code::WithCommands)
+        } else {
+            (argument.to_owned(), Code::Raw(None))
+        };
+        self.declared_code.insert(environment, code);
+    }
+
+    /// True when a bracket at the start of the code environment `base` is its
+    /// text, as in the output of R: one on the next line, or any where the
+    /// environment has no options.
+    pub(super) fn starts_with_code(&mut self, base: &str) -> bool {
+        match base {
+            "verbatim" | "spverbatim" | "alltt" => true,
+            "lstlisting" => false,
+            _ => {
+                let rest = self.text[self.at..].trim_start_matches([' ', '\t']);
+                !rest.starts_with('[') && self.code_environment(base, None).is_some()
+            }
+        }
     }
 
     /// The argument of `\path|..|` and its like, or of
@@ -75,7 +118,11 @@ impl Parser<'_> {
             let _ = self.take_braced_raw();
         }
         let rest = &self.text[self.at..];
-        let open = rest.chars().next().filter(|c| DELIMITERS.contains(c));
+        let open = rest.chars().next().filter(|c| {
+            // Behind its language, `\mintinline` has its code in any case.
+            let any = name == "mintinline" && self.at > saved;
+            DELIMITERS.contains(c) || (any && c.is_ascii_punctuation() && !"{}\\%".contains(*c))
+        });
         let code = open.and_then(|open| {
             let body = &rest[open.len_utf8()..];
             code_end(body, open).map(|end| &body[..end])
@@ -87,6 +134,23 @@ impl Parser<'_> {
         self.at += code.len() + 2;
         let text = Node::Text(code.to_owned());
         Some(simple_macro(name.to_owned(), vec![vec![text]]))
+    }
+
+    /// The column preamble of a table, in which the sign of a
+    /// `\MakeShortVerb` is a rule. `None` when there is no such sign.
+    pub(super) fn preamble_without_code(&mut self) -> Option<Node> {
+        let sign = self.short_verb.take()?;
+        let saved = self.at;
+        self.skip_ws();
+        let preamble = if self.text[self.at..].starts_with('{') {
+            self.at += 1;
+            Some(Node::Group(self.group()))
+        } else {
+            self.at = saved;
+            None
+        };
+        self.short_verb = Some(sign);
+        preamble
     }
 
     /// Read `{\|}` or `\|` behind the macro that makes the sign start and
@@ -139,51 +203,23 @@ pub(super) fn verb(code: String) -> Node {
     }
 }
 
-/// The code environments `text` declares, each with its language.
-fn declared_environments(text: &str) -> HashMap<String, Code> {
-    let mut declared = HashMap::new();
-    for keyword in DECLARATIONS {
-        for after in text.split(keyword).skip(1) {
-            let window = (0..=MAX_DECLARATION.min(after.len()))
-                .rev()
-                .find(|at| after.is_char_boundary(*at))
-                .unwrap_or(0);
-            let after = after[..window].trim_start_matches(['*', ' ', '\t', '\n']);
-            let (opt, after) = match scan_balanced_bracket(after) {
-                Some((opt, after)) => (Some(opt), after.trim_start()),
-                None => (None, after),
-            };
-            let Some((name, options)) = scan_balanced_brace(after) else {
-                continue;
-            };
-            let name = name.trim();
-            if *keyword == MINTED {
-                let environment =
-                    opt.map_or_else(|| format!("{name}code"), |opt| opt.trim().into());
-                declared.insert(environment, Code::Raw(Some(name.to_owned())));
-            } else {
-                let code = if states_commands(options) {
-                    Code::WithCommands
-                } else {
-                    Code::Raw(None)
-                };
-                declared.insert(name.to_owned(), code);
-            }
-        }
-    }
-    declared
-}
-
 /// True when one of the arguments at the start of `text` turns commands on.
 fn states_commands(text: &str) -> bool {
-    let mut rest = text.trim_start();
+    let mut rest = skip_ws_and_comments(text);
     while let Some((argument, tail)) =
         scan_balanced_brace(rest).or_else(|| scan_balanced_bracket(rest))
     {
-        if argument.contains(COMMANDS_ON) {
+        if turns_commands_on(argument) {
             return true;
         }
-        rest = tail.trim_start();
+        rest = skip_ws_and_comments(tail);
     }
     false
+}
+
+/// True for a list of options with [`COMMANDS_ON`] among its keys.
+fn turns_commands_on(options: &str) -> bool {
+    options
+        .split(',')
+        .any(|option| option.trim_start().starts_with(COMMANDS_ON))
 }

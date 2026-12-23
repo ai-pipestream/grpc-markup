@@ -8,7 +8,7 @@
 //! has to again.
 
 use crate::latex::macros::Macros;
-use crate::latex::parser::Node;
+use crate::latex::parser::{CODE_WITH_COMMANDS, Node};
 use crate::latex::shows::Shows;
 use crate::latex::vocab::{SUB_FLOATS, TABULAR_ENVS, box_spec};
 
@@ -55,7 +55,10 @@ fn write_out(nodes: Vec<Node>, macros: &Macros) -> Vec<Node> {
                 // The table reads its own cells.
                 let is_table = TABULAR_ENVS.contains(&name.trim_end_matches('*'));
                 if shows.has(Shows::CUSTOM) && !is_table {
+                    let is_code = name == CODE_WITH_COMMANDS;
+                    let outer = macros.literal.replace(macros.literal.get() || is_code);
                     *body = write_out(std::mem::take(body), macros);
+                    macros.literal.set(outer);
                     *shows = Shows::in_environment(name, body);
                 }
                 *shows = shows.without(Shows::CUSTOM);

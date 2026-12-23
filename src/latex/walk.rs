@@ -13,7 +13,7 @@ use super::flatten::{
 };
 use super::float::{Float, is_sub_float, label_in, stated_kind, stated_type};
 use super::macros::{Flattened, Macros, scan_balanced_brace};
-use super::parser::Node;
+use super::parser::{CODE_WITH_COMMANDS, Node};
 use super::shows::Shows;
 use super::vocab::{
     HEADINGS, MATH_ENVS, TABULAR_ENVS, THEOREM_ENVS, VERBATIM_ENVS, float_env, front_matter_role,
@@ -514,9 +514,13 @@ impl Walk<'_, '_> {
             "itemize" | "compactitem" | "asparaitem" | "inparaitem" | "description"
             | "compactdesc" | "asparadesc" | "inparadesc" => self.list(body, false, None, ctx),
             _ if TABULAR_ENVS.contains(&base) => self.tabular(body),
-            // One with commands in it has a parsed body instead.
-            _ if VERBATIM_ENVS.contains(&base) && body.is_empty() => {
-                self.emit_code_env(base, opt, arg, raw)
+            _ if VERBATIM_ENVS.contains(&base) => self.emit_code_env(base, opt, arg, raw),
+            CODE_WITH_COMMANDS => {
+                // What the macros in it make is code too.
+                let outer = self.macros.literal.replace(true);
+                let result = self.nodes(body, ctx);
+                self.macros.literal.set(outer);
+                result
             }
             "tikzpicture" => self.emit_tikz_env(raw),
             "thebibliography" => {

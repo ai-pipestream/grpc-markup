@@ -6,7 +6,7 @@
 mod common;
 
 use common::latex::{body, paragraphs, rows};
-use common::{blocks_labelled, client, options, parse_ok};
+use common::{blocks_labelled, client, options, parse_ok, table_starts};
 use grpc_markup::proto::v1 as pb;
 
 /// The code blocks, each as its text and its language.
@@ -51,6 +51,10 @@ async fn a_code_environment_the_document_declares_is_code() {
 \newtcblisting[auto counter]{box}{listing only}
 \newminted{python}{linenos}
 \newminted[sql]{postgresql}{}
+% \lstnewenvironment{aside}{}{}
+\iffalse \lstnewenvironment{aside}{}{} \fi
+\NewTCBListing%
+  {late}{}{}
 \begin{document}
 \begin{shell}
 a && b --c
@@ -67,6 +71,15 @@ j & k
 \begin{sql}
 l & m
 \end{sql}
+\begin{verbatim}
+\lstnewenvironment{aside}{}{}
+\end{verbatim}
+\begin{aside}
+Plain \emph{prose}.
+\end{aside}
+\begin{late}
+n && o
+\end{late}
 \end{document}
 ";
     let events = parse_ok(&client, source, options(pb::MarkupFormat::Latex)).await;
@@ -78,9 +91,12 @@ l & m
             ("g && h --i", ""),
             ("j & k", "python"),
             ("l & m", "postgresql"),
+            ("\\lstnewenvironment{aside}{}{}", ""),
+            ("n && o", ""),
         ]
         .map(|(text, language)| (text.to_owned(), language.to_owned()))
     );
+    assert_eq!(paragraphs(&events), ["Plain prose."]);
 }
 
 #[tokio::test]
@@ -119,7 +135,7 @@ async fn inline_code_between_any_signs_is_as_written() {
     let events = body(
         r"\mintinline[bgcolor=x]{c}|if (a && b) x--;| and \mintinline{c}{y--}.
 
-\path|/a--b&c|, \nolinkurl!http://e.org/?a=1&b=2--3! and \url|http://e.org/a%20b--c|.
+\path|/a--b&c|, \mintinline{sh}:ls | a--b:, \nolinkurl!http://e.org/?a=1&b=2--3! and \url|http://e.org/a%20b--c|.
 
 \Verb|p && q--| and \Verb[fontsize=\small]+r--+.
 
@@ -132,7 +148,7 @@ async fn inline_code_between_any_signs_is_as_written() {
         paragraphs(&events),
         [
             "if (a && b) x--; and y--.",
-            "/a--b&c, http://e.org/?a=1&b=2--3 and http://e.org/a%20b--c.",
+            "/a--b&c, ls | a--b, http://e.org/?a=1&b=2--3 and http://e.org/a%20b--c.",
             "p && q-- and r--.",
             "Now s && t-- but | u | is text.",
         ]
@@ -146,4 +162,85 @@ async fn a_macro_in_a_literal_argument_keeps_its_dashes() {
         body(r"\newcommand{\host}{http://a--b.org}\nolinkurl{\host/x} and \eprint[arXiv]{2401.1}")
             .await;
     assert_eq!(paragraphs(&events), ["http://a--b.org/x and [arXiv]2401.1"]);
+}
+
+#[tokio::test]
+async fn code_inside_other_text_stays_in_it() {
+    let events = body(
+        r"\begin{tabular}{ll}
+\begin{BVerbatim}
+a && b --c
+\end{BVerbatim} & \begin{lstlisting}[language=c]
+d--;
+\end{lstlisting}
+\end{tabular}
+
+A\footnote{Run \begin{Verbatim}
+cd build && make
+\end{Verbatim} first.}",
+    )
+    .await;
+    assert_eq!(rows(&events), [["a && b --c", "d--;"]]);
+    let notes = blocks_labelled(&events, pb::BlockLabel::Footnote);
+    assert_eq!(notes[0].text, "Run cd build && make first.");
+}
+
+#[tokio::test]
+async fn highlighted_code_keeps_the_signs_in_its_macros() {
+    let events = body(
+        r"\newcommand{\NormalTok}[1]{#1}\newcommand{\hlstr}[1]{\textcolor[rgb]{0,0,1}{#1}}
+\begin{Highlighting}[]
+git\NormalTok{ commit --amend }
+\end{Highlighting}
+
+\begin{alltt}
+x <- \hlstr{''}\hlstr{--fast}
+\end{alltt}
+
+\begin{figure}\begin{alltt}\NormalTok{a --b}\end{alltt}\includegraphics{x}\end{figure}
+
+Prose \NormalTok{p--q}.",
+    )
+    .await;
+    assert_eq!(
+        paragraphs(&events),
+        ["git commit --amend", "x <- ''--fast", "a --b", "Prose p–q."]
+    );
+}
+
+#[tokio::test]
+async fn a_code_sign_is_a_rule_in_a_preamble() {
+    let events = body(
+        r"\MakeShortVerb{\|}\begin{tabular}{l|l} a & |b--| \\ \end{tabular}
+\begin{tabular}{|l|c|}c & d\end{tabular}
+
+After.",
+    )
+    .await;
+    assert_eq!(rows(&events), [["a", "b--"], ["c", "d"]]);
+    let columns: Vec<usize> = table_starts(&events)
+        .iter()
+        .map(|start| start.columns.len())
+        .collect();
+    assert_eq!(columns, [2, 2]);
+    assert_eq!(paragraphs(&events), ["After."]);
+}
+
+#[tokio::test]
+async fn code_output_that_starts_with_a_bracket_keeps_it() {
+    for name in ["Soutput", "verbatim"] {
+        let events = body(&format!("\\begin{{{name}}}\n[1] 4\n\\end{{{name}}}")).await;
+        assert_eq!(
+            code(&events),
+            [("[1] 4".to_owned(), String::new())],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_option_that_only_speaks_of_commands_turns_none_on() {
+    let events =
+        body("\\begin{lstlisting}[caption={commandchars demo}]\na \\b{c}\n\\end{lstlisting}").await;
+    assert_eq!(code(&events), [("a \\b{c}".to_owned(), String::new())]);
 }

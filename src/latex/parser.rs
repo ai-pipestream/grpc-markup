@@ -13,8 +13,8 @@ use super::macros::CustomMacro;
 use super::shows::Shows;
 use super::vocab::{
     ASSIGNED, BOX_SPECS, CITATIONS, HEADINGS, IGNORED_SPECS, LITERAL_ARGS, MATH_ENVS, SUB_FLOATS,
-    TAB_STOPS, VERBATIM_ENVS, accent_named, front_matter_role, is_picture, is_text_wrapper,
-    layout_env_spec, symbol, takes_a_name,
+    TAB_STOPS, TABULAR_ENVS, VERBATIM_ENVS, accent_named, front_matter_role, is_picture,
+    is_text_wrapper, layout_env_spec, symbol, takes_a_name,
 };
 use super::{CANCEL_STRIDE, MAX_ENV_NAME, MAX_NESTING};
 
@@ -22,6 +22,7 @@ mod args;
 mod code;
 mod conditionals;
 
+pub(super) use code::CODE_WITH_COMMANDS;
 use code::Code;
 
 /// The characters [`Parser::nodes`] does not read as plain text. All are
@@ -186,8 +187,8 @@ pub(super) struct Parser<'t> {
     pub(super) literal: bool,
     /// The conditionals `\newif` declares, collected when first asked for.
     declared_ifs: Option<HashSet<&'t str>>,
-    /// The code environments the document declares, once one is asked for.
-    declared_code: Option<HashMap<String, Code>>,
+    /// The code environments the document has declared so far.
+    declared_code: HashMap<String, Code>,
     /// The sign that starts and ends code after a `\MakeShortVerb`.
     short_verb: Option<u8>,
     /// Scans for the end of an `\iffalse` that found none.
@@ -220,7 +221,7 @@ impl<'t> Parser<'t> {
             tabbing: 0,
             literal: false,
             declared_ifs: None,
-            declared_code: None,
+            declared_code: HashMap::new(),
             short_verb: None,
             failed_scans: 0,
             flattened: 0,
@@ -489,6 +490,12 @@ impl<'t> Parser<'t> {
                     return Some(node);
                 }
             }
+            "lstnewenvironment"
+            | "DefineVerbatimEnvironment"
+            | "newtcblisting"
+            | "NewTCBListing"
+            | "DeclareTCBListing"
+            | "newminted" => self.declare_code(&name),
             "MakeShortVerb" | "MakeShortVerb*" | "DefineShortVerb" | "DeleteShortVerb"
             | "UndefineShortVerb" => {
                 self.short_verb(name.trim_end_matches('*'));
@@ -720,8 +727,8 @@ impl<'t> Parser<'t> {
                 let opt = self.take_opt();
                 let arg = self.take_braced_raw();
                 (opt, arg)
-            } else if MATH_ENVS.contains(&base) {
-                // A bracket that opens a formula is part of it.
+            } else if MATH_ENVS.contains(&base) || self.starts_with_code(base) {
+                // A bracket that opens a formula or code is part of it.
                 (None, None)
             } else if matches!(name.as_str(), "tabular*" | "supertabular*")
                 || matches!(base, "tabularx" | "tabulary" | "xltabular")
@@ -772,9 +779,23 @@ impl<'t> Parser<'t> {
         let tabbing = usize::from(base == "tabbing");
         self.tabbing += tabbing;
         let outer = self.literal;
-        self.literal |= matches!(code, Some(Code::WithCommands));
-        let body = self.nodes(Some(&name));
+        let with_commands = matches!(code, Some(Code::WithCommands));
+        self.literal |= with_commands;
+        let preamble = TABULAR_ENVS
+            .contains(&base)
+            .then(|| self.preamble_without_code())
+            .flatten();
+        let mut body = self.nodes(Some(&name));
+        if let Some(preamble) = preamble {
+            body.insert(0, preamble);
+        }
         self.literal = outer;
+        // The walk knows all of these by one name.
+        let name = if with_commands {
+            CODE_WITH_COMMANDS.to_owned()
+        } else {
+            name
+        };
         self.tabbing -= tabbing;
         self.depth -= 1;
         if self.text[self.at..].starts_with("\\end") {

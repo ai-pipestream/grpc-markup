@@ -7,7 +7,9 @@
 //! the answer, so no level has to look through the levels under it again.
 
 use super::parser::Node;
-use super::vocab::{HEADINGS, SUB_FLOATS, TABULAR_ENVS, is_picture, is_structural};
+use super::vocab::{
+    FloatScope, HEADINGS, SUB_FLOATS, TABULAR_ENVS, float_env, is_picture, is_structural,
+};
 
 /// A set of the things a node can hold, itself included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +30,8 @@ impl Shows {
     pub(super) const CUSTOM: Self = Self(1 << 4);
     /// A caption without a number, `\caption*`.
     pub(super) const STARRED: Self = Self(1 << 5);
+    /// A caption in a box environment, which can be that of the box alone.
+    pub(super) const BOXED: Self = Self(1 << 6);
     /// A picture or a table.
     const ITEM: Self = Self(Self::PICTURE.0 | Self::TABLE.0);
 
@@ -83,7 +87,10 @@ impl Shows {
         // These make their argument one text, so what is in it is no
         // picture, table or caption of the float around them.
         if inner.has(Self::ITEM.with(Self::CAPTION)) && is_structural(name) {
-            let text = Self::ITEM.with(Self::CAPTION).with(Self::STARRED);
+            let text = Self::ITEM
+                .with(Self::CAPTION)
+                .with(Self::STARRED)
+                .with(Self::BOXED);
             return own.with(inner.without(text));
         }
         own.with(inner)
@@ -103,6 +110,11 @@ impl Shows {
                 .without(Self::PICTURE)
                 .with(Self::TABLE)
                 .with(Self::BLOCK)
+        } else if inner.has(Self::CAPTION)
+            && float_env(name.trim_end_matches('*'))
+                .is_some_and(|(_, scope)| scope == FloatScope::Box)
+        {
+            inner.with(Self::BLOCK).with(Self::BOXED)
         } else {
             inner.with(Self::BLOCK)
         }

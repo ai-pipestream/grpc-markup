@@ -887,8 +887,17 @@ async fn a_box_around_a_captioned_box_has_no_caption_by_that() {
 \begin{minipage}{3cm}\includegraphics{a}\caption{A}\end{minipage}
 \includegraphics{b}\end{minipage}\caption{B}\label{b}\end{figure}
 \begin{figure}\begin{minipage}{6cm}\begin{center}\includegraphics{c}\caption{C}\end{center}
-\end{minipage}\begin{minipage}{6cm}\includegraphics{d}\end{minipage}\caption{D}\end{figure}",
+\end{minipage}\begin{minipage}{6cm}\includegraphics{d}\end{minipage}\caption{D}\end{figure}
+\begin{figure}\textbf{\begin{minipage}{3cm}\includegraphics{e}\caption{E}\end{minipage}
+\includegraphics{f}}\caption{F}\end{figure}
+\begin{figure}\begin{subfigure}{6cm}\begin{minipage}{3cm}\includegraphics{g}\captionof{figure}{G}
+\end{minipage}\includegraphics{h}\end{subfigure}\caption{H}\end{figure}",
     )
     .await;
-    assert_eq!(pictures_of(&events), ["a A ", "b B b", "c C ", "d D "]);
+    assert_eq!(
+        pictures_of(&events),
+        [
+            "a A ", "b B b", "c C ", "d D ", "e E ", "f F ", "g G ", "h H "
+        ]
+    );
 }

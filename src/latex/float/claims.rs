@@ -291,11 +291,8 @@ impl Lifted<'_> {
         // One caption and one thing to show, as most floats have. In a box
         // may be another with a caption of its own.
         let in_boxes = |token: &Token<'_>| match token {
-            Token::Items(Node::Environment { name, shows, .. }) => {
-                let scope = float_env(name.trim_end_matches('*')).map(|(_, scope)| scope);
-                scope == Some(FloatScope::Box) && shows.has(Shows::CAPTION)
-            }
-            Token::Items(_) | Token::Caption(_) | Token::Blank(_) => false,
+            Token::Items(node) => Shows::any(std::slice::from_ref(*node), Shows::BOXED),
+            Token::Caption(_) | Token::Blank(_) => false,
         };
         if self.captions.is_empty()
             || (self.captions.len() == 1

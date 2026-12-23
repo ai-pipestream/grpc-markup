@@ -7,11 +7,12 @@ use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
 
 use super::macros::{Flattened, Macros, scan_balanced_brace, scan_balanced_bracket};
-use super::parser::{Node, Parser};
+use super::parser::{CODE_WITH_COMMANDS, Node, Parser};
 use super::vocab::{
     ASSIGNED, BARE_IGNORED, ESCAPED, INVISIBLE, LITERAL_ARGS, LONGTABLE_MARKS, SPACES, SUB_FLOATS,
-    TABULAR_ENVS, accent_named, accented, box_spec, citation_kind, front_matter_role, ignored_spec,
-    is_table_color, is_table_rule, is_text_wrapper, is_word_separator, symbol, wrapper_mark,
+    TABULAR_ENVS, VERBATIM_ENVS, accent_named, accented, box_spec, citation_kind,
+    front_matter_role, ignored_spec, is_table_color, is_table_rule, is_text_wrapper,
+    is_word_separator, symbol, wrapper_mark,
 };
 
 /// Nodes flattened to inline text, with the runs they carry recorded.
@@ -53,21 +54,20 @@ fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline)
                     Mark::style(pb::SpanStyle::Math).with_raw(&expanded),
                 );
             }
-            Node::Environment { name, body, .. } => {
-                if TABULAR_ENVS.contains(&name.trim_end_matches('*')) {
-                    // Its cells become words of the text around it.
-                    for node in tabular_cells(body) {
-                        if let Node::Cells(cells) = node {
-                            for text in cells.split('&') {
-                                out.push(text);
-                                out.space();
-                            }
-                        } else {
-                            flatten_into(std::slice::from_ref(node), macros, depth, out);
-                        }
-                    }
+            Node::Environment {
+                name, body, raw, ..
+            } => {
+                let base = name.trim_end_matches('*');
+                if TABULAR_ENVS.contains(&base) {
+                    flatten_table(tabular_cells(body), macros, depth, out);
+                } else if VERBATIM_ENVS.contains(&base) {
+                    // Code in a cell or a note is a run of its text.
+                    out.push_marked(raw.trim(), Mark::style(pb::SpanStyle::Code));
                 } else {
+                    let is_code = base == CODE_WITH_COMMANDS;
+                    let outer = macros.literal.replace(macros.literal.get() || is_code);
                     flatten_into(body, macros, depth, out);
+                    macros.literal.set(outer);
                 }
             }
             Node::Macro {
@@ -89,6 +89,22 @@ fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline)
                     out,
                 );
             }
+        }
+    }
+}
+
+/// The cells of a table inside other text, as words of that text.
+fn flatten_table(cells: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
+    for node in cells {
+        if let Node::Cells(cells) = node {
+            for (at, text) in cells.split('&').enumerate() {
+                if at > 0 {
+                    out.space();
+                }
+                out.push(text);
+            }
+        } else {
+            flatten_into(std::slice::from_ref(node), macros, depth, out);
         }
     }
 }
@@ -222,7 +238,8 @@ pub(super) fn flatten_macro(
                 macros.literal.set(outer);
             }
         }
-        // The arguments before the last are geometry; what follows a front matter macro inside other text is a word of its own.
+        // The arguments before the last are geometry; what follows a front
+        // matter macro inside other text is a word of its own.
         _ if box_spec(name).is_some() || matches!(name, "multicolumn" | "multirow") => {
             if let Some(arg) = args.last() {
                 flatten_into(arg, macros, depth, out);
