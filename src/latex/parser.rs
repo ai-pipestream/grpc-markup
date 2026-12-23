@@ -10,8 +10,9 @@ use crate::parse::{Cancel, ParseError};
 
 use super::macros::{CustomMacro, MAX_OPT_BYTES};
 use super::vocab::{
-    GREEDY_IGNORED, HEADINGS, MATH_ENVS, TAB_STOPS, VERBATIM_ENVS, accent_named, citation_kind,
-    is_table_rule, is_text_wrapper, layout_env_spec, symbol,
+    ASSIGNED, HEADINGS, MATH_ENVS, SUB_FLOATS, TAB_STOPS, VERBATIM_ENVS, accent_named, box_spec,
+    citation_kind, front_matter_role, ignored_spec, is_picture, is_text_wrapper, layout_env_spec,
+    symbol, takes_a_name,
 };
 use super::{CANCEL_STRIDE, MAX_ENV_NAME, MAX_NESTING};
 
@@ -28,6 +29,8 @@ fn empty_custom_macros() -> &'static HashMap<String, CustomMacro> {
 pub(super) enum Node {
     /// A character run, comments stripped.
     Text(String),
+    /// An alignment tab, `&`: a cell boundary inside a table.
+    Tab,
     /// A `{...}` group.
     Group(Vec<Node>),
     /// A control sequence with parsed or raw-captured arguments.
@@ -71,25 +74,43 @@ pub(super) enum Sig {
     /// `\rowcolor[model]{color}[left][right]`: the overhangs are optional
     /// and must not be taken from a following `\cellcolor`.
     RowColor,
-    /// Every adjacent `[..]` and `{..}`, discarded with the macro.
-    Greedy,
+    /// `\multirow[pos]{rows}[struts]{width}[shift]{text}`, where the width
+    /// may also be a bare `*` or `=`.
+    MultiRow,
+    /// Arguments that are discarded with the macro.
+    Ignored(&'static str),
+    /// A box: every argument but the last is layout.
+    Boxed(&'static str),
+    /// A TeX parameter or primitive with an unbraced value.
+    Assigned,
 }
 
 /// The signature of a macro name.
 pub(super) fn signature(name: &str) -> Sig {
-    if GREEDY_IGNORED.contains(&name) {
-        return Sig::Greedy;
+    if let Some(spec) = ignored_spec(name) {
+        return Sig::Ignored(spec);
+    }
+    if let Some(spec) = box_spec(name) {
+        return Sig::Boxed(spec);
+    }
+    if ASSIGNED.contains(&name) {
+        return Sig::Assigned;
     }
     if citation_kind(name).is_some() {
         return Sig::Citation;
     }
     match name {
         "hline" => return Sig::None,
-        "toprule" | "midrule" | "bottomrule" | "item" => return Sig::OptOnly,
+        "toprule" | "midrule" | "bottomrule" | "item" | "tabularnewline" | "footnotemark" => {
+            return Sig::OptOnly;
+        }
         "cline" | "cmidrule" => return Sig::Rule(1),
         "specialrule" => return Sig::Rule(3),
-        "href" | "textcolor" | "colorbox" => return Sig::Fixed(2),
-        "multicolumn" | "multirow" => return Sig::Fixed(3),
+        "href" | "textcolor" | "colorbox" | "captionof" | "texorpdfstring" | "subcaptionbox" => {
+            return Sig::Fixed(2);
+        }
+        "multicolumn" => return Sig::Fixed(3),
+        "multirow" => return Sig::MultiRow,
         "cellcolor" | "arrayrulecolor" | "doublerulesepcolor" => return Sig::Layout(1),
         "setcounter" => return Sig::Layout(2),
         "rowcolors" => return Sig::Layout(3),
@@ -98,6 +119,9 @@ pub(super) fn signature(name: &str) -> Sig {
     }
     let fixed_one = HEADINGS.iter().any(|(heading, _)| *heading == name)
         || is_text_wrapper(name)
+        || front_matter_role(name).is_some()
+        || SUB_FLOATS.contains(&name)
+        || is_picture(name)
         || matches!(
             name,
             "title"
@@ -106,11 +130,11 @@ pub(super) fn signature(name: &str) -> Sig {
                 | "url"
                 | "caption"
                 | "footnote"
+                | "footnotetext"
                 | "marginpar"
                 | "thanks"
                 | "altaffiliation"
                 | "label"
-                | "includegraphics"
                 | "input"
                 | "include"
                 | "bibitem"
@@ -124,6 +148,9 @@ pub(super) struct Parser<'t> {
     pub(super) at: usize,
     depth: usize,
     tabbing: usize,
+    /// Set while the argument of a macro is a name or typewriter text, in
+    /// which `--`, quotes and `&` are the characters themselves.
+    literal: bool,
     pub(super) flattened: u64,
     no_brace_from: usize,
     no_bracket_from: usize,
@@ -150,6 +177,7 @@ impl<'t> Parser<'t> {
             at: 0,
             depth: 0,
             tabbing: 0,
+            literal: false,
             flattened: 0,
             no_brace_from: usize::MAX,
             no_bracket_from: usize::MAX,
@@ -218,6 +246,16 @@ impl<'t> Parser<'t> {
                 '~' => {
                     run.push(' ');
                     self.at += 1;
+                }
+                '&' if !self.literal => {
+                    flush_run(&mut run, &mut nodes);
+                    nodes.push(Node::Tab);
+                    self.at += 1;
+                }
+                '-' | '`' | '\'' if !self.literal => {
+                    let (printed, len) = ligature(rest);
+                    run.push(printed);
+                    self.at += len;
                 }
                 _ => {
                     run.push(c);
@@ -320,6 +358,10 @@ impl<'t> Parser<'t> {
                 _ if self.tabbing > 0 && TAB_STOPS.contains(&first) => {
                     Some(Node::Text(" ".to_owned()))
                 }
+                '\\' => {
+                    self.skip_row_space();
+                    Some(simple_macro("\\".to_owned(), Vec::new()))
+                }
                 _ => {
                     let name = first.to_string();
                     let args = if accent_named(&name).is_some() {
@@ -350,9 +392,34 @@ impl<'t> Parser<'t> {
                 }
                 return None;
             }
-            "def" => {
+            "def" | "edef" | "gdef" | "xdef" => {
                 self.consume_def_declaration();
                 return None;
+            }
+            "iffalse" => {
+                self.skip_false_branch();
+                return None;
+            }
+            "ExplSyntaxOn" => {
+                // Programming, not text, up to the end of the document when
+                // it is never switched off.
+                let rest = &self.text[self.at..];
+                const OFF: &str = "\\ExplSyntaxOff";
+                self.at = rest
+                    .find(OFF)
+                    .map_or(self.text.len(), |n| self.at + n + OFF.len());
+                return None;
+            }
+            "verb" | "verb*" | "lstinline" => {
+                if let Some(code) = self.take_verb(&name) {
+                    return Some(Node::Macro {
+                        name: "verb".to_owned(),
+                        opt: None,
+                        opt2: None,
+                        args: Vec::new(),
+                        raw_args: vec![code],
+                    });
+                }
             }
             _ => {}
         }
@@ -399,8 +466,45 @@ impl<'t> Parser<'t> {
     }
 
     fn parse_builtin_macro(&mut self, base: &str) -> Node {
+        let outer = self.literal;
+        self.literal |= takes_a_name(base) || base == "texttt";
+        let node = self.read_builtin_macro(base);
+        self.literal = outer;
+        node
+    }
+
+    fn read_builtin_macro(&mut self, base: &str) -> Node {
         let (opt, opt2, args) = match signature(base) {
             Sig::None => (None, None, Vec::new()),
+            Sig::Fixed(count) if matches!(base, "url" | "href") => {
+                let opt = self.take_opt();
+                let mut args: Vec<Vec<Node>> = Vec::new();
+                if let Some(url) = self.take_url() {
+                    args.push(if url.contains('\\') {
+                        // An address built from the document's own macros.
+                        let mut inner =
+                            Parser::with_custom(&url, Cancel::default(), self.custom_macros);
+                        inner.literal = true;
+                        inner.nodes(None)
+                    } else {
+                        vec![Node::Text(url)]
+                    });
+                }
+                if !args.is_empty() {
+                    args.extend(self.take_braced_nodes(count - 1));
+                }
+                (opt, None, args)
+            }
+            Sig::Fixed(count) if SUB_FLOATS.contains(&base) => {
+                // `[list entry][caption]`: with one bracket, it is both.
+                let first = self.take_opt();
+                let second = if first.is_some() {
+                    self.take_opt()
+                } else {
+                    None
+                };
+                (second.or(first), None, self.take_braced_nodes(count))
+            }
             Sig::OptOnly => (self.take_opt(), None, Vec::new()),
             Sig::Fixed(count) => {
                 let opt = self.take_opt();
@@ -428,7 +532,6 @@ impl<'t> Parser<'t> {
                         break;
                     }
                 }
-                let _ = is_table_rule(base);
                 (None, None, Vec::new())
             }
             Sig::RowColor => {
@@ -438,8 +541,36 @@ impl<'t> Parser<'t> {
                 let _ = self.take_opt();
                 (opt, None, args)
             }
-            Sig::Greedy => {
-                self.consume_greedy_args();
+            Sig::MultiRow => {
+                let _ = self.take_opt();
+                let mut args = self.take_braced_nodes(1);
+                let _ = self.take_opt();
+                self.skip_ws();
+                if self.text[self.at..].starts_with(['*', '=']) {
+                    self.at += 1;
+                    args.push(Vec::new());
+                } else {
+                    args.extend(self.take_braced_nodes(1));
+                }
+                let _ = self.take_opt();
+                args.extend(self.take_groups(1, Self::skip_layout_gap));
+                (None, None, args)
+            }
+            Sig::Ignored(spec) => {
+                self.skip_args(spec);
+                (None, None, Vec::new())
+            }
+            Sig::Boxed(spec) => {
+                let saved = self.at;
+                self.skip_args(&spec[..spec.len() - 1]);
+                let args = self.take_groups(1, Self::skip_layout_gap);
+                if args.is_empty() {
+                    self.at = saved;
+                }
+                (None, None, args)
+            }
+            Sig::Assigned => {
+                self.skip_assigned_value();
                 (None, None, Vec::new())
             }
         };
@@ -488,25 +619,174 @@ impl<'t> Parser<'t> {
         args
     }
 
-    fn consume_greedy_args(&mut self) {
-        loop {
-            let saved = self.at;
-            self.skip_inline_arg_gap();
-            if self.text[self.at..].starts_with('[') {
-                if self.take_opt().is_none() {
-                    self.at = saved;
-                    break;
+    /// Skip the arguments of `spec`, in the notation of
+    /// [`super::vocab::IGNORED_SPECS`], up to the first one that is missing.
+    fn skip_args(&mut self, spec: &str) {
+        for kind in spec.chars() {
+            let taken = match kind {
+                '[' => {
+                    let _ = self.take_opt();
+                    true
                 }
-            } else if self.text[self.at..].starts_with('{') {
-                if self.take_braced_raw().is_none() {
-                    self.at = saved;
-                    break;
+                '=' => {
+                    self.skip_blanks();
+                    if self.text[self.at..].starts_with('=') {
+                        self.at += 1;
+                    }
+                    true
                 }
-            } else {
-                self.at = saved;
-                break;
+                'c' => self.take_braced_raw().is_some() || self.skip_control_sequence(),
+                _ => self.take_braced_raw().is_some(),
+            };
+            if !taken {
+                return;
             }
         }
+    }
+
+    /// Skip one control sequence of a definition, whose name may hold `@`.
+    fn skip_control_sequence(&mut self) -> bool {
+        let saved = self.at;
+        self.skip_inline_arg_gap();
+        let Some(rest) = self.text[self.at..].strip_prefix('\\') else {
+            self.at = saved;
+            return false;
+        };
+        let letters = rest
+            .find(|c: char| !c.is_ascii_alphabetic() && c != '@')
+            .unwrap_or(rest.len());
+        self.at += 1 + if letters > 0 {
+            letters
+        } else {
+            rest.chars().next().map_or(0, char::len_utf8)
+        };
+        true
+    }
+
+    /// Skip the unbraced value of a TeX parameter or primitive: a number or
+    /// a length with its `plus` and `minus`. Braces are taken too, which is
+    /// how `\vskip{1cm}` is often written.
+    fn skip_assigned_value(&mut self) {
+        self.skip_ws();
+        let mut rest = &self.text[self.at..];
+        if rest.starts_with('{') {
+            let _ = self.take_braced_raw();
+            return;
+        }
+        if let Some(value) = rest.strip_prefix('=') {
+            rest = value.trim_start_matches([' ', '\t']);
+        }
+        let Some(mut rest) = after_quantity(rest, false) else {
+            return;
+        };
+        for word in ["plus", "minus"] {
+            if let Some(after) = rest.trim_start_matches([' ', '\t']).strip_prefix(word)
+                && let Some(after) = after_quantity(after.trim_start_matches([' ', '\t']), false)
+            {
+                rest = after;
+            }
+        }
+        self.at = self.text.len() - rest.len();
+    }
+
+    /// Skip the star and the extra space of a row or line end:
+    /// `\\*[2pt]`. A bracket that holds no length is text.
+    fn skip_row_space(&mut self) {
+        if self.text[self.at..].starts_with('*') {
+            self.at += 1;
+        }
+        let rest = self.text[self.at..].trim_start_matches([' ', '\t']);
+        if let Some(inner) = rest.strip_prefix('[')
+            && let Some(after) = after_quantity(inner.trim_start_matches([' ', '\t']), true)
+            && let Some(after) = after.trim_start_matches([' ', '\t']).strip_prefix(']')
+        {
+            self.at = self.text.len() - after.len();
+        }
+    }
+
+    /// Skip what `\iffalse` switches off: to its `\else` or its `\fi`,
+    /// past the conditionals inside.
+    fn skip_false_branch(&mut self) {
+        let mut depth = 0usize;
+        while let Some(hit) = self.text[self.at..].find('\\') {
+            let name = &self.text[self.at + hit + 1..];
+            let letters = name
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(name.len());
+            self.at += hit + 1 + letters;
+            match &name[..letters] {
+                "" => self.at += name.chars().next().map_or(0, char::len_utf8),
+                "fi" | "else" if depth == 0 => return,
+                "fi" => depth -= 1,
+                // `\iff` is the only other macro here that is no conditional.
+                "iff" => {}
+                other if other.starts_with("if") => depth += 1,
+                _ => {}
+            }
+        }
+        self.at = self.text.len();
+    }
+
+    /// The code of `\verb|..|` or `\lstinline[..]{..}`, on one line.
+    fn take_verb(&mut self, name: &str) -> Option<String> {
+        let saved = self.at;
+        if name == "lstinline" {
+            let _ = self.take_opt();
+        }
+        let rest = &self.text[self.at..];
+        let open = rest.chars().next()?;
+        let close = if open == '{' && name == "lstinline" {
+            '}'
+        } else {
+            open
+        };
+        let body = &rest[open.len_utf8()..];
+        let end = body
+            .char_indices()
+            .take(MAX_OPT_BYTES)
+            .find(|(_, c)| *c == close || *c == '\n')
+            .filter(|(_, c)| *c == close)
+            .map(|(end, _)| end);
+        let Some(end) = end.filter(|_| !open.is_whitespace()) else {
+            self.at = saved;
+            return None;
+        };
+        self.at += open.len_utf8() + end + close.len_utf8();
+        Some(body[..end].to_owned())
+    }
+
+    /// The address of a `\url` or `\href`, in which `%` starts no comment
+    /// and every other character stands for itself. An escaped `\%`, `\#`,
+    /// `\&` or `\_` is that character.
+    fn take_url(&mut self) -> Option<String> {
+        let saved = self.at;
+        self.skip_ws();
+        let Some(rest) = self.text[self.at..]
+            .strip_prefix('{')
+            .filter(|_| self.at < self.no_brace_from)
+        else {
+            self.at = saved;
+            return None;
+        };
+        let mut url = String::new();
+        let mut depth = 0usize;
+        let mut chars = rest.char_indices().peekable();
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '}' if depth == 0 => {
+                    self.at += 1 + index + 1;
+                    return Some(url);
+                }
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                '\\' if matches!(chars.peek(), Some((_, '%' | '#' | '&' | '_' | '~'))) => continue,
+                _ => {}
+            }
+            url.push(c);
+        }
+        self.no_brace_from = saved;
+        self.at = saved;
+        None
     }
 
     fn consume_def_declaration(&mut self) {
@@ -621,9 +901,13 @@ impl<'t> Parser<'t> {
                 let opt = self.take_opt();
                 let arg = self.take_braced_raw();
                 (opt, arg)
-            } else if name == "tabular*" {
+            } else if MATH_ENVS.contains(&base) {
+                // A bracket that opens a formula is part of it.
+                (None, None)
+            } else if name == "tabular*" || matches!(base, "tabularx" | "tabulary" | "xltabular") {
                 // `\begin{tabular*}{width}[pos]{cols}`: the width is not
                 // the column specification, and `[pos]` sits after it.
+                let _ = (base == "xltabular").then(|| self.take_opt());
                 let arg = self.take_braced_raw();
                 let opt = self.take_opt();
                 (opt, arg)
@@ -958,6 +1242,60 @@ impl<'t> Parser<'t> {
             _ => Vec::new(),
         }
     }
+}
+
+/// The character LaTeX prints for the dashes or quotes at the start of
+/// `text`, and the bytes they take.
+fn ligature(text: &str) -> (char, usize) {
+    for (source, printed) in [("---", '—'), ("--", '–'), ("``", '“'), ("''", '”')] {
+        if text.starts_with(source) {
+            return (printed, source.len());
+        }
+    }
+    (text.chars().next().unwrap_or(' '), 1)
+}
+
+/// What follows a number, a length or a length macro at the start of
+/// `text`; `None` when it starts with neither. After a number, only a name
+/// that reads as a length belongs to it (`0.5\textwidth`) unless
+/// `any_name`: in `\looseness=-1\textbf{a}` the macro is text.
+fn after_quantity(text: &str, any_name: bool) -> Option<&str> {
+    let unsigned = text.trim_start_matches(['+', '-', ' ', '\t']);
+    let number = unsigned.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let mut rest = number;
+    if let Some(name) = number.strip_prefix('\\') {
+        let after = name.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '@');
+        let name = &name[..name.len() - after.len()];
+        let is_length = any_name
+            || number.len() == unsigned.len()
+            || ["width", "height", "depth", "skip", "indent", "sep", "size"]
+                .iter()
+                .any(|end| name.ends_with(end));
+        if !name.is_empty() && is_length {
+            return Some(after);
+        }
+    }
+    if number.len() == unsigned.len() {
+        return None;
+    }
+    let unit = number.trim_start_matches([' ', '\t']);
+    for name in [
+        "true pt", "pt", "pc", "in", "bp", "cm", "mm", "dd", "cc", "sp", "em", "ex", "mu", "fil",
+    ] {
+        if let Some(after) = unit.strip_prefix(name) {
+            // `fil`, `fill` and `filll`.
+            let after = if name == "fil" {
+                after.trim_start_matches('l')
+            } else {
+                after
+            };
+            if !after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                rest = after;
+            }
+            break;
+        }
+    }
+    Some(rest)
 }
 
 fn simple_macro(name: String, args: Vec<Vec<Node>>) -> Node {

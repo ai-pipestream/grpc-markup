@@ -2,43 +2,49 @@
 
 //! LaTeX `tabular` column specification and row builder helpers.
 
-use crate::parse::{Emitter, ParseError, Table};
+use crate::parse::{Cancel, Emitter, ParseError, Table};
 use crate::proto::v1 as pb;
 use crate::spans::Inline;
+use crate::table_spans::{MAX_CARRIED_SPANS, MAX_COLSPAN, MAX_ROWSPAN};
 
 use super::flatten::{flatten_into, flatten_macro, flatten_nodes};
 use super::macros::Macros;
-use super::parser::Node;
-use super::vocab::{is_table_color, is_table_rule};
+use super::parser::{Node, Parser};
 
-/// Emit a `tabular` environment's `TableStart`, `TableRow`, and `TableEnd` events.
+/// Emit the `TableStart`, `TableRow`, and `TableEnd` events of one table.
+/// `table` carries what the float around it knows: caption and anchor.
 pub(super) fn emit_tabular(
     emitter: &mut Emitter<'_>,
     macros: &Macros,
-    float_anchor: &mut Option<String>,
+    mut table: Table,
     body: &[Node],
 ) -> Result<(), ParseError> {
-    let mut columns = Vec::new();
     let cells_start = body
         .iter()
         .position(|node| !matches!(node, Node::Text(text) if text.trim().is_empty()))
         .map_or(0, |first| match body.get(first) {
             Some(Node::Group(spec)) => {
-                columns = column_specs(spec);
+                table.columns = column_specs(spec);
                 first + 1
             }
             _ => first,
         });
+    emitter.table_start(table)?;
+    let mut grid = GridBuilder::default();
+    read_rows(macros, &mut grid, &body[cells_start..]);
+    grid.end_row();
+    for cells in grid.rows {
+        emitter.table_row(false, cells)?;
+    }
+    emitter.table_end()
+}
 
-    emitter.table_start(Table {
-        columns,
-        anchor_id: float_anchor.take(),
-        ..Table::default()
-    })?;
-    let mut row = RowBuilder::default();
-    for node in &body[cells_start..] {
+/// Read the cells of `nodes` into `grid`.
+fn read_rows(macros: &Macros, grid: &mut GridBuilder, nodes: &[Node]) {
+    for node in nodes {
         match node {
-            Node::Text(text) => push_cell_text(&mut row, text),
+            Node::Tab => grid.finish_cell(),
+            Node::Text(text) => grid.cell.push(text),
             Node::Macro {
                 name,
                 opt,
@@ -46,18 +52,17 @@ pub(super) fn emit_tabular(
                 args,
                 raw_args,
             } => match name.as_str() {
-                "\\" => {
-                    if let Some(cells) = row.take_row() {
-                        emitter.table_row(false, cells)?;
+                _ if macros.overrides(name) => {
+                    // The definition may hold tabs and row ends.
+                    if let Some(expanded) = macros.enter_expansion(name, raw_args) {
+                        let inner = Parser::with_custom(&expanded, Cancel::default(), &macros.defs)
+                            .nodes(None);
+                        read_rows(macros, grid, &inner);
+                        macros.exit_expansion(name);
                     }
                 }
-                "multicolumn" if !macros.overrides(name) => {
-                    apply_span(&mut row.spans.0, args, macros, &mut row.cell);
-                }
-                "multirow" if !macros.overrides(name) => {
-                    apply_span(&mut row.spans.1, args, macros, &mut row.cell);
-                }
-                _ if (is_table_rule(name) || is_table_color(name)) && !macros.overrides(name) => {}
+                "\\" | "tabularnewline" => grid.end_row(),
+                "multicolumn" | "multirow" => grid.apply_span(name, args, macros),
                 _ => flatten_macro(
                     name,
                     opt.as_deref(),
@@ -66,45 +71,13 @@ pub(super) fn emit_tabular(
                     raw_args,
                     macros,
                     0,
-                    &mut row.cell,
+                    &mut grid.cell,
                 ),
             },
             other => {
-                flatten_into(std::slice::from_ref(other), macros, 0, &mut row.cell);
+                flatten_into(std::slice::from_ref(other), macros, 0, &mut grid.cell);
             }
         }
-    }
-    if let Some(cells) = row.take_row() {
-        emitter.table_row(false, cells)?;
-    }
-    emitter.table_end()
-}
-
-fn push_cell_text(row: &mut RowBuilder, text: &str) {
-    if text.contains('&') {
-        let mut parts = text.split('&');
-        if let Some(first) = parts.next() {
-            row.cell.push(first);
-        }
-        for part in parts {
-            row.finish_cell();
-            row.cell.push(part);
-        }
-    } else {
-        row.cell.push(text);
-    }
-}
-
-fn apply_span(span_slot: &mut u32, args: &[Vec<Node>], macros: &Macros, cell: &mut Inline) {
-    if let Some(count) = args
-        .first()
-        .map(|arg| flatten_nodes(arg, macros))
-        .and_then(|n| n.parse::<u32>().ok())
-    {
-        *span_slot = count.max(1);
-    }
-    if let Some(content) = args.get(2) {
-        flatten_into(content, macros, 0, cell);
     }
 }
 
@@ -187,43 +160,134 @@ fn spec_text(nodes: &[Node]) -> String {
     out
 }
 
-/// One `tabular` row being assembled.
+/// The rows of one table, the last of them being assembled.
 #[derive(Default)]
-struct RowBuilder {
+struct GridBuilder {
     cell: Inline,
+    /// Columns and rows the current cell spans; zero when it says nothing.
     spans: (u32, u32),
     column: u32,
     cells: Vec<pb::TableCell>,
+    rows: Vec<Vec<pb::TableCell>>,
+    /// Cells ended in this row, placeholders included.
+    ended: u32,
+    /// Cells that span down past their own row.
+    lanes: Vec<Lane>,
 }
 
-impl RowBuilder {
+/// A cell that spans down over later rows.
+struct Lane {
+    /// First column covered.
+    start: u32,
+    /// One past the last column covered.
+    end: u32,
+    /// First row no longer covered.
+    until: usize,
+    /// Where the cell is: row, and place in the row.
+    cell: (usize, usize),
+}
+
+impl GridBuilder {
+    /// Read a `\multicolumn` or `\multirow`, one inside the other included.
+    fn apply_span(&mut self, name: &str, args: &[Vec<Node>], macros: &Macros) {
+        let count = args
+            .first()
+            .map(|arg| flatten_nodes(arg, macros))
+            .and_then(|count| count.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        if name == "multicolumn" {
+            self.spans.0 = count.clamp(1, MAX_COLSPAN);
+        } else {
+            self.spans.1 = count.clamp(1, MAX_ROWSPAN);
+        }
+        for node in args.get(2).map(Vec::as_slice).unwrap_or_default() {
+            match node {
+                Node::Macro { name, args, .. }
+                    if matches!(name.as_str(), "multicolumn" | "multirow")
+                        && !macros.overrides(name) =>
+                {
+                    self.apply_span(name, args, macros);
+                }
+                _ => flatten_into(std::slice::from_ref(node), macros, 0, &mut self.cell),
+            }
+        }
+    }
+
     fn finish_cell(&mut self) {
-        let (column_span, row_span) = self.spans;
-        let column_span = column_span.max(1);
-        self.spans = (1, 1);
+        let column_span = self.spans.0.max(1);
+        let row_span = self.spans.1.max(1);
+        self.spans = (0, 0);
+        self.ended += 1;
         let (text, spans) = self.cell.take();
+        let start = self.column;
+        let end = start.saturating_add(column_span);
+        self.column = end;
+        let row = self.rows.len();
+        if text.is_empty() && row_span == 1 && self.is_covered(start, end) {
+            // LaTeX has the author write an empty cell under a `\multirow`.
+            // The cell above already fills that place.
+            return;
+        }
+        // A cell with text under a `\multirow` that states too many rows
+        // prints where it stands, so the cell above ends before it.
+        let rows = &mut self.rows;
+        self.lanes.retain(|lane| {
+            let hit = lane.cell.0 < row && lane.start < end && start < lane.end;
+            if hit {
+                let (above, place) = lane.cell;
+                rows[above][place].row_span = u32::try_from(row - above).unwrap_or(1);
+            }
+            !hit
+        });
+        if row_span > 1 && self.lanes.len() < MAX_CARRIED_SPANS {
+            self.lanes.push(Lane {
+                start,
+                end,
+                until: row + row_span as usize,
+                cell: (row, self.cells.len()),
+            });
+        }
         self.cells.push(pb::TableCell {
-            column_index: self.column,
+            column_index: start,
             text,
             column_span,
-            row_span: row_span.max(1),
+            row_span,
             is_header: false,
             spans,
             ..pb::TableCell::default()
         });
-        self.column += column_span;
     }
 
-    fn take_row(&mut self) -> Option<Vec<pb::TableCell>> {
-        if !self.cell.is_empty() || !self.cells.is_empty() {
+    /// True when cells of earlier rows cover every column of `start..end`.
+    fn is_covered(&self, start: u32, end: u32) -> bool {
+        let row = self.rows.len();
+        let mut at = start;
+        while at < end {
+            let Some(lane) = self
+                .lanes
+                .iter()
+                .find(|lane| lane.cell.0 < row && (lane.start..lane.end).contains(&at))
+            else {
+                return false;
+            };
+            at = lane.end;
+        }
+        true
+    }
+
+    /// End the row. What follows the last row end is rules and blanks, not
+    /// one more row.
+    fn end_row(&mut self) {
+        if !self.cell.is_empty() || self.ended > 0 || self.spans != (0, 0) {
             self.finish_cell();
         }
         self.column = 0;
-        let cells = std::mem::take(&mut self.cells);
-        if cells.iter().any(|cell| !cell.text.is_empty()) {
-            Some(cells)
-        } else {
-            None
+        self.ended = 0;
+        if self.cells.is_empty() {
+            return;
         }
+        self.rows.push(std::mem::take(&mut self.cells));
+        let row = self.rows.len();
+        self.lanes.retain(|lane| lane.until > row);
     }
 }

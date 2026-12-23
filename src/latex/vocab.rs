@@ -65,6 +65,10 @@ pub(super) const CITATIONS: &[(&str, pb::ReferenceKind)] = &[
     ("Citeauthor", pb::ReferenceKind::Citation),
     ("Citeyear", pb::ReferenceKind::Citation),
     ("Citeyearpar", pb::ReferenceKind::Citation),
+    ("citenum", pb::ReferenceKind::Citation),
+    ("parencite", pb::ReferenceKind::Citation),
+    ("textcite", pb::ReferenceKind::Citation),
+    ("autocite", pb::ReferenceKind::Citation),
     ("ref", pb::ReferenceKind::CrossRef),
     ("Ref", pb::ReferenceKind::CrossRef),
     ("pageref", pb::ReferenceKind::CrossRef),
@@ -75,6 +79,7 @@ pub(super) const CITATIONS: &[(&str, pb::ReferenceKind)] = &[
     ("Vref", pb::ReferenceKind::CrossRef),
     ("nameref", pb::ReferenceKind::CrossRef),
     ("Nameref", pb::ReferenceKind::CrossRef),
+    ("subref", pb::ReferenceKind::CrossRef),
     ("eqref", pb::ReferenceKind::EquationRef),
 ];
 
@@ -203,6 +208,10 @@ pub(super) const SYMBOLS: &[(&str, &str)] = &[
     ("TeX", "TeX"),
     ("textasciicircum", "^"),
     ("textasciitilde", "~"),
+    ("textasciigrave", "`"),
+    ("textasciiacute", "´"),
+    ("textquotesingle", "'"),
+    ("textquotedbl", "\""),
     ("textbackslash", "\\"),
     ("textbar", "|"),
     ("textbraceleft", "{"),
@@ -230,6 +239,19 @@ pub(super) const SYMBOLS: &[(&str, &str)] = &[
     ("textregistered", "®"),
     ("textsection", "§"),
     ("textsterling", "£"),
+    ("textyen", "¥"),
+    ("textcent", "¢"),
+    ("texttimes", "×"),
+    ("textdiv", "÷"),
+    ("textpm", "±"),
+    ("textminus", "−"),
+    ("textmu", "µ"),
+    ("textohm", "Ω"),
+    ("textonehalf", "½"),
+    ("textonequarter", "¼"),
+    ("textthreequarters", "¾"),
+    ("textordfeminine", "ª"),
+    ("textordmasculine", "º"),
     ("texttrademark", "™"),
     ("textunderscore", "_"),
     ("guillemotleft", "«"),
@@ -295,15 +317,18 @@ pub(super) fn is_word_separator(name: &str) -> bool {
 /// True for macros that produce their own block rather than inline text.
 pub(super) fn is_structural(name: &str) -> bool {
     HEADINGS.iter().any(|(heading, _)| *heading == name)
+        || front_matter_role(name).is_some()
+        || is_picture(name)
         || matches!(
             name,
             "title"
                 | "author"
                 | "date"
                 | "caption"
+                | "captionof"
                 | "footnote"
+                | "footnotetext"
                 | "marginpar"
-                | "includegraphics"
                 | "input"
                 | "include"
         )
@@ -407,63 +432,299 @@ pub(super) const LAYOUT_ENV_SPECS: &[(&str, &str)] = &[
     ("otherlanguage", "[{"),
     ("otherlanguage*", "[{"),
     ("algorithmic", "["),
+    ("CJK", "{{"),
+    ("CJK*", "{{"),
 ];
 
 /// The layout argument specification for a layout wrapper environment.
 pub(super) fn layout_env_spec(name: &str) -> Option<&'static str> {
-    LAYOUT_ENV_SPECS
+    spec_of(LAYOUT_ENV_SPECS, name)
+}
+
+/// Macros that print nothing, each with the arguments it takes: preamble
+/// machinery, spacing, counters, page furniture, index entries. `[` is an
+/// optional bracket, `{` a group, `c` a control sequence or a group, `=` an
+/// optional equals sign. The arguments are exact: a group or a bracket after
+/// them is text, and `\vspace{1cm}{\Huge Title}` must keep its title.
+pub(super) const IGNORED_SPECS: &[(&str, &str)] = &[
+    ("documentclass", "[{["),
+    ("documentstyle", "[{"),
+    ("LoadClass", "[{["),
+    ("usepackage", "[{["),
+    ("RequirePackage", "[{["),
+    ("PassOptionsToPackage", "{{"),
+    ("PassOptionsToClass", "{{"),
+    ("NeedsTeXFormat", "{["),
+    ("ProvidesPackage", "{["),
+    ("ProvidesClass", "{["),
+    ("DeclareOption", "{{"),
+    ("AtBeginDocument", "{"),
+    ("AtEndDocument", "{"),
+    ("geometry", "{"),
+    ("hypersetup", "{"),
+    ("lstset", "{"),
+    ("lstdefinestyle", "{{"),
+    ("lstdefinelanguage", "[{[{["),
+    ("tcbset", "{"),
+    ("tikzset", "{"),
+    ("pgfplotsset", "{"),
+    ("usetikzlibrary", "{"),
+    ("usepgfplotslibrary", "{"),
+    ("sisetup", "{"),
+    ("captionsetup", "[{"),
+    ("graphicspath", "{"),
+    ("DeclareGraphicsExtensions", "{"),
+    ("DeclareGraphicsRule", "{{{{"),
+    ("bibliography", "{"),
+    ("bibliographystyle", "{"),
+    ("addbibresource", "[{"),
+    ("nocite", "{"),
+    ("newcommand", "c[[{"),
+    ("renewcommand", "c[[{"),
+    ("providecommand", "c[[{"),
+    ("DeclareRobustCommand", "c[[{"),
+    ("DeclareMathOperator", "c{"),
+    ("DeclareMathSymbol", "c{{{"),
+    ("DeclareMathAlphabet", "c{{{{"),
+    ("DeclareSymbolFont", "{{{{{"),
+    ("DeclareFontFamily", "{{{"),
+    ("DeclareFontShape", "{{{{{{"),
+    ("newenvironment", "{[[{{"),
+    ("renewenvironment", "{[[{{"),
+    ("newtheorem", "{[{["),
+    ("theoremstyle", "{"),
+    ("newtheoremstyle", "{{{{{{{{{["),
+    ("numberwithin", "[{{"),
+    ("crefname", "{{{"),
+    ("Crefname", "{{{"),
+    ("setlength", "c{"),
+    ("addtolength", "c{"),
+    ("settowidth", "c{"),
+    ("settoheight", "c{"),
+    ("newlength", "c"),
+    ("newcounter", "{["),
+    ("addtocounter", "{{"),
+    ("stepcounter", "{"),
+    ("refstepcounter", "{"),
+    ("usecounter", "{"),
+    ("newif", "c"),
+    ("let", "c=c"),
+    ("newsavebox", "c"),
+    ("sbox", "c{"),
+    ("vspace", "{"),
+    ("hspace", "{"),
+    ("addvspace", "{"),
+    ("enlargethispage", "{"),
+    ("definecolor", "[{{{"),
+    ("colorlet", "[{[{"),
+    ("color", "[{"),
+    ("pagecolor", "[{"),
+    ("pagestyle", "{"),
+    ("thispagestyle", "{"),
+    ("pagenumbering", "{"),
+    ("markboth", "{{"),
+    ("markright", "{"),
+    ("lhead", "[{"),
+    ("chead", "[{"),
+    ("rhead", "[{"),
+    ("lfoot", "[{"),
+    ("cfoot", "[{"),
+    ("rfoot", "[{"),
+    ("fancyhead", "[{"),
+    ("fancyfoot", "[{"),
+    ("fancyhf", "[{"),
+    ("fancyheadoffset", "[{"),
+    ("fancypagestyle", "{{"),
+    ("titleformat", "{[{{{{["),
+    ("titlespacing", "{{{{["),
+    ("addcontentsline", "{{{"),
+    ("addtocontents", "{{"),
+    ("hyphenation", "{"),
+    ("selectlanguage", "{"),
+    ("inputencoding", "{"),
+    ("rule", "[{{"),
+    ("phantom", "{"),
+    ("hphantom", "{"),
+    ("vphantom", "{"),
+    ("noalign", "{"),
+    ("linebreak", "["),
+    ("nolinebreak", "["),
+    ("pagebreak", "["),
+    ("nopagebreak", "["),
+    ("index", "[{"),
+    ("glossary", "{"),
+    ("nomenclature", "[{{"),
+    ("newacronym", "[{{{"),
+    ("newglossaryentry", "{{"),
+];
+
+/// The arguments of a macro that prints nothing, when `name` is one.
+pub(super) fn ignored_spec(name: &str) -> Option<&'static str> {
+    spec_of(IGNORED_SPECS, name)
+}
+
+fn spec_of(specs: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
+    specs
         .iter()
-        .find(|(env, _)| *env == name)
+        .find(|(known, _)| *known == name)
         .map(|(_, spec)| *spec)
 }
 
-/// Macros that are consumed together with every bracket or brace argument
-/// glued to them, and produce nothing: preamble machinery, spacing,
-/// counters, page furniture. `\vspace{-1mm}` must not emit `-1mm`.
-pub(super) const GREEDY_IGNORED: &[&str] = &[
-    "documentclass",
-    "usepackage",
-    "geometry",
-    "hypersetup",
-    "lstset",
-    "bibliography",
-    "bibliographystyle",
-    "newcommand",
-    "renewcommand",
-    "providecommand",
-    "newenvironment",
-    "renewenvironment",
-    "newtheorem",
-    "theoremstyle",
-    "setlength",
-    "addtolength",
-    "newcounter",
-    "newlength",
-    "vspace",
-    "hspace",
+/// Macros that print their last argument, each with its arguments in the
+/// notation of [`IGNORED_SPECS`]: those before the last are widths, heights,
+/// positions, colors, languages or link targets.
+pub(super) const BOX_SPECS: &[(&str, &str)] = &[
+    ("makebox", "[[{"),
+    ("framebox", "[[{"),
+    ("fbox", "{"),
+    ("parbox", "[[[{{"),
+    ("raisebox", "{[[{"),
+    ("resizebox", "{{{"),
+    ("scalebox", "{[{"),
+    ("rotatebox", "[{{"),
+    ("adjustbox", "{{"),
+    ("fcolorbox", "[{{{"),
+    ("centerline", "{"),
+    ("makecell", "[{"),
+    ("thead", "[{"),
+    ("shortstack", "[{"),
+    ("foreignlanguage", "[{{"),
+    ("hyperref", "[{"),
+];
+
+/// The arguments of a macro that prints its last one, when `name` is one.
+pub(super) fn box_spec(name: &str) -> Option<&'static str> {
+    spec_of(BOX_SPECS, name)
+}
+
+/// TeX parameters and primitives whose value follows without braces, as in
+/// `\looseness=-1` or `\vskip 1ex plus 2pt`.
+pub(super) const ASSIGNED: &[&str] = &[
+    "looseness",
+    "tolerance",
+    "pretolerance",
+    "hbadness",
+    "vbadness",
+    "hfuzz",
+    "vfuzz",
+    "overfullrule",
+    "widowpenalty",
+    "clubpenalty",
+    "interlinepenalty",
+    "hyphenpenalty",
+    "exhyphenpenalty",
+    "penalty",
+    "emergencystretch",
+    "parindent",
+    "parskip",
+    "baselineskip",
+    "topskip",
+    "leftskip",
+    "rightskip",
+    "abovedisplayskip",
+    "belowdisplayskip",
+    "abovedisplayshortskip",
+    "belowdisplayshortskip",
+    "tabcolsep",
+    "arraycolsep",
+    "arrayrulewidth",
+    "fboxsep",
+    "fboxrule",
+    "itemsep",
+    "parsep",
+    "topsep",
+    "leftmargin",
+    "itemindent",
+    "columnsep",
     "vskip",
     "hskip",
-    "definecolor",
-    "colorlet",
-    "color",
-    "pagestyle",
-    "thispagestyle",
-    "pagenumbering",
-    "markboth",
-    "markright",
-    "lhead",
-    "rhead",
-    "cfoot",
-    "hyphenation",
-    "rule",
-    "phantom",
-    "hphantom",
-    "vphantom",
-    "linebreak",
-    "nolinebreak",
-    "pagebreak",
-    "nopagebreak",
+    "kern",
 ];
+
+/// Front matter macros that print a block of their own, with the role the
+/// block gets.
+pub(super) const FRONT_MATTER: &[(&str, &str)] = &[
+    ("affiliation", "affiliation"),
+    ("affil", "affiliation"),
+    ("address", "affiliation"),
+    ("institute", "affiliation"),
+    ("email", "email"),
+    ("preprint", "preprint"),
+];
+
+/// The role of a front matter macro, when `name` is one.
+pub(super) fn front_matter_role(name: &str) -> Option<&'static str> {
+    spec_of(FRONT_MATTER, name)
+}
+
+/// Macros that show a picture file, the older ones included.
+pub(super) const PICTURES: &[&str] = &["includegraphics", "epsfig", "psfig", "epsfbox", "epsffile"];
+
+/// True when `name` shows a picture file.
+pub(super) fn is_picture(name: &str) -> bool {
+    PICTURES.contains(&name)
+}
+
+/// Macros whose argument is a key, a path or a file name: dashes, quotes
+/// and `&` in it are part of the name.
+pub(super) fn takes_a_name(name: &str) -> bool {
+    citation_kind(name).is_some()
+        || is_picture(name)
+        || matches!(name, "label" | "bibitem" | "input" | "include")
+}
+
+/// What a float holds first and foremost, which is what its caption names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FloatKind {
+    /// A figure, or an environment of no stated kind.
+    Figure,
+    /// A table.
+    Table,
+}
+
+/// Environments whose `\caption` belongs to the picture or table in them.
+/// The flag tells the ones that are part of a page only and are a float
+/// just when they hold a caption.
+pub(super) const FLOAT_ENVS: &[(&str, FloatKind, bool)] = &[
+    ("figure", FloatKind::Figure, true),
+    ("wrapfigure", FloatKind::Figure, true),
+    ("floatingfigure", FloatKind::Figure, true),
+    ("sidewaysfigure", FloatKind::Figure, true),
+    ("SCfigure", FloatKind::Figure, true),
+    ("subfigure", FloatKind::Figure, true),
+    ("table", FloatKind::Table, true),
+    ("wraptable", FloatKind::Table, true),
+    ("sidewaystable", FloatKind::Table, true),
+    ("threeparttable", FloatKind::Table, true),
+    ("subtable", FloatKind::Table, true),
+    ("minipage", FloatKind::Figure, false),
+    ("center", FloatKind::Figure, false),
+];
+
+/// The float an environment is: its kind, and whether it is one always.
+pub(super) fn float_env(base: &str) -> Option<(FloatKind, bool)> {
+    FLOAT_ENVS
+        .iter()
+        .find(|(name, ..)| *name == base)
+        .map(|(_, kind, always)| (*kind, *always))
+}
+
+/// Macros that set a part of a float with its own caption:
+/// `\subfloat[caption]{content}`.
+pub(super) const SUB_FLOATS: &[&str] = &["subfloat", "subfigure", "subtable", "subcaptionbox"];
+
+/// Environments whose body is rows of cells.
+pub(super) const TABULAR_ENVS: &[&str] = &[
+    "tabular",
+    "tabularx",
+    "tabulary",
+    "longtable",
+    "supertabular",
+    "xltabular",
+];
+
+/// Row ends, and the marks of a table's repeated head and foot.
+pub(super) const LONGTABLE_MARKS: &[&str] = &["endhead", "endfirsthead", "endfoot", "endlastfoot"];
 
 /// Bare macros silently discarded: spacing, layout, legacy formatting.
 pub(super) const BARE_IGNORED: &[&str] = &[

@@ -5,8 +5,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::parse::Cancel;
+
 use super::MAX_ENV_NAME;
-use super::vocab::{is_structural, is_table_rule};
+use super::parser::{Node, Parser};
+use super::vocab::{MATH_ENVS, VERBATIM_ENVS, is_structural, is_table_rule};
 
 /// Upper bound in bytes when scanning an optional `[default]` or `[...]`
 /// argument so malformed inputs never trigger quadratic scans.
@@ -202,6 +205,7 @@ pub(super) fn collect_newcommands(
     for (keyword, overwrite) in [
         ("\\newcommand", true),
         ("\\renewcommand", true),
+        ("\\DeclareRobustCommand", true),
         ("\\providecommand", false),
     ] {
         scan_newcommand_keyword(text, keyword, overwrite, macros, opaque);
@@ -281,14 +285,176 @@ fn scan_newcommand_keyword(
     }
 }
 
+/// The title of each environment `\newtheorem{name}[counter]{Title}`
+/// declares.
+pub(super) fn collect_theorems(text: &str) -> HashMap<String, String> {
+    let mut theorems = HashMap::new();
+    let mut rest = text;
+    while let Some(hit) = rest.find("\\newtheorem") {
+        rest = &rest[hit + "\\newtheorem".len()..];
+        let after = skip_ws_and_comments(rest.strip_prefix('*').unwrap_or(rest));
+        if !after.starts_with('{') {
+            continue;
+        }
+        let Some((name, after)) = scan_balanced_brace(after) else {
+            // Unbalanced to the end of the input; so is every later one.
+            break;
+        };
+        let mut after = skip_ws_and_comments(after);
+        if let Some((_, tail)) = scan_balanced_bracket(after) {
+            after = skip_ws_and_comments(tail);
+        }
+        if after.starts_with('{') {
+            let Some((title, tail)) = scan_balanced_brace(after) else {
+                break;
+            };
+            theorems.insert(name.trim().to_owned(), strip_latex_comments(title));
+            rest = tail;
+        }
+    }
+    theorems
+}
+
+/// The longest definition [`inline_delimiters`] writes out.
+const MAX_DELIMITER_BYTES: usize = 256;
+
+/// `body` with every macro that opens or closes an environment written out,
+/// so that the reader sees the `\begin` and the `\end`: `\be` for
+/// `\begin{equation}`. An environment of the document's own that sets its
+/// body as a formula is written out for the same reason: read as text, the
+/// formula would lose its commands. `None` when the document defines none.
+pub(super) fn inline_delimiters(
+    definitions: &str,
+    body: &str,
+    macros: &HashMap<String, CustomMacro>,
+) -> Option<String> {
+    let delimiters: HashMap<&str, &str> = macros
+        .iter()
+        .filter(|(_, spec)| {
+            spec.num_args == 0
+                && spec.body.len() <= MAX_DELIMITER_BYTES
+                && spec.body.matches("\\begin{").count() != spec.body.matches("\\end{").count()
+        })
+        .map(|(name, spec)| (name.as_str(), spec.body.as_str()))
+        .collect();
+    let environments = math_environments(definitions);
+    if delimiters.is_empty() && environments.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(hit) = rest.find(['\\', '%']) {
+        out.push_str(&rest[..hit]);
+        rest = &rest[hit..];
+        let copied = if rest.starts_with('%') {
+            rest.find('\n').unwrap_or(rest.len())
+        } else {
+            let letters = rest[1..]
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len() - 1);
+            let name = &rest[1..=letters];
+            if matches!(name, "begin" | "end")
+                && let Some((environment, tail)) = environment_name(&rest[1 + letters..])
+                && let Some((begin, end)) = environments.get(environment)
+            {
+                out.push_str(if name == "begin" { begin } else { end });
+                rest = tail;
+                continue;
+            }
+            // The name in its own definition stays.
+            let defined =
+                out.ends_with("command{") || out.ends_with("command") || out.ends_with("def");
+            if let Some(text) = delimiters.get(name).filter(|_| !defined) {
+                out.push_str(text);
+                rest = &rest[1 + letters..];
+                continue;
+            }
+            verbatim_len(rest).unwrap_or_else(|| {
+                1 + if letters > 0 {
+                    letters
+                } else {
+                    rest[1..].chars().next().map_or(0, char::len_utf8)
+                }
+            })
+        };
+        out.push_str(&rest[..copied]);
+        rest = &rest[copied..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The `\newenvironment` definitions without arguments whose begin code
+/// opens a formula, as `name -> (begin code, end code)`.
+fn math_environments(text: &str) -> HashMap<&str, (&str, &str)> {
+    let mut environments = HashMap::new();
+    let mut rest = text;
+    while let Some(hit) = rest.find("newenvironment") {
+        rest = &rest[hit + "newenvironment".len()..];
+        let mut after = skip_ws_and_comments(rest.strip_prefix('*').unwrap_or(rest));
+        let mut parts = [""; 3];
+        for part in &mut parts {
+            if !after.starts_with('{') {
+                break;
+            }
+            let Some((inner, tail)) = scan_balanced_brace(after) else {
+                // Unbalanced to the end of the input.
+                return environments;
+            };
+            *part = inner;
+            after = skip_ws_and_comments(tail);
+        }
+        let [name, begin, end] = parts;
+        let opens = begin.matches("$$").count() % 2 == 1
+            || begin.matches("\\[").count() > begin.matches("\\]").count()
+            || MATH_ENVS.iter().any(|math| {
+                let opened = [format!("\\begin{{{math}}}"), format!("\\begin{{{math}*}}")];
+                opened.iter().any(|open| begin.contains(open.as_str()))
+                    && !begin.contains(&format!("\\end{{{math}"))
+            });
+        if opens && !end.is_empty() && begin.len() + end.len() <= MAX_DELIMITER_BYTES {
+            environments.insert(name.trim(), (begin, end));
+        }
+        rest = after;
+    }
+    environments
+}
+
+/// The name in the `{name}` at the start of `text`, and what follows it.
+fn environment_name(text: &str) -> Option<(&str, &str)> {
+    let inner = text.strip_prefix('{')?;
+    let (end, _) = inner
+        .char_indices()
+        .take(MAX_ENV_NAME)
+        .find(|(_, c)| *c == '}')?;
+    Some((&inner[..end], &inner[end + 1..]))
+}
+
+/// The length of the verbatim environment that starts at `text`.
+fn verbatim_len(text: &str) -> Option<usize> {
+    let (name, _) = environment_name(text.strip_prefix("\\begin")?)?;
+    if !VERBATIM_ENVS.contains(&name.trim_end_matches('*')) {
+        return None;
+    }
+    let end = format!("\\end{{{name}}}");
+    Some(text.find(&end).map_or(text.len(), |at| at + end.len()))
+}
+
 fn scan_def_commands(
     text: &str,
     macros: &mut HashMap<String, CustomMacro>,
     opaque: &mut HashSet<String>,
 ) {
     let mut rest = text;
-    while let Some(hit) = rest.find("\\def") {
-        let after = &rest[hit + 4..];
+    while let Some(hit) = rest.find("def") {
+        let after = &rest[hit + 3..];
+        if !["\\", "\\e", "\\g", "\\x"]
+            .iter()
+            .any(|start| rest[..hit].ends_with(start))
+        {
+            rest = after;
+            continue;
+        }
         rest = after;
         if !after
             .chars()
@@ -383,6 +549,8 @@ impl Drop for ActiveGuard<'_> {
 #[derive(Default)]
 pub(super) struct Macros {
     pub(super) defs: HashMap<String, CustomMacro>,
+    /// The printed title of each environment a `\newtheorem` declares.
+    pub(super) theorems: HashMap<String, String>,
     /// Macro names currently mid-expansion to stop recursive loops at one pass.
     active: RefCell<HashSet<String>>,
     /// Expanded bytes still allowed to expand.
@@ -448,6 +616,7 @@ impl Macros {
     ) -> Self {
         Self {
             defs,
+            theorems: HashMap::new(),
             active: RefCell::default(),
             opaque,
             budget: Cell::new(
@@ -462,12 +631,27 @@ impl Macros {
         }
     }
 
+    /// The anchor of a `\footnotetext`: the number it states, or the note
+    /// the last marker announced.
+    pub(super) fn footnote_text_key(&self, number: Option<&str>) -> String {
+        match number.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(number) => format!("footnote-{number}"),
+            None if self.footnotes.get() == 0 => self.footnote_key().0,
+            None => format!("footnote-{}", self.footnotes.get()),
+        }
+    }
+
     /// The anchor a footnote body carries when the source names none, and
     /// the marker its reference leaves in the text.
     pub(super) fn footnote_key(&self) -> (String, String) {
         let n = self.footnotes.get() + 1;
         self.footnotes.set(n);
         (format!("footnote-{n}"), n.to_string())
+    }
+
+    /// Parse a fragment under the document's own definitions.
+    pub(super) fn parse(&self, raw: &str) -> Vec<Node> {
+        Parser::with_custom(raw, Cancel::default(), &self.defs).nodes(None)
     }
 
     /// True when the document itself defines `name`.

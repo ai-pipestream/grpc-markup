@@ -438,6 +438,15 @@ fn unclosed_end_and_begin_runs_are_linear() {
         "\\item[",
         "\\newcommand{",
         "\\newcommand\\a{",
+        "\\url{",
+        "\\verb|x",
+        "\\newtheorem{",
+        "\\newenvironment{",
+        "\\multirow{2}{*}{",
+        "\\begin{figure}\\caption{",
+        "\\begin{center}\\caption{x}",
+        "\\\\[",
+        "\\looseness=",
     ] {
         let outcome = hostile(Format::Latex, opener.repeat(1_000_000 / opener.len()));
         outcome.within(Duration::from_secs(10));

@@ -9,9 +9,9 @@ use crate::spans::{Inline, Mark};
 use super::macros::{Flattened, Macros, scan_balanced_brace, scan_balanced_bracket};
 use super::parser::{Node, Parser};
 use super::vocab::{
-    BARE_IGNORED, ESCAPED, GREEDY_IGNORED, INVISIBLE, SPACES, accent_named, accented,
-    citation_kind, is_table_color, is_table_rule, is_text_wrapper, is_word_separator, symbol,
-    wrapper_mark,
+    ASSIGNED, BARE_IGNORED, ESCAPED, INVISIBLE, LONGTABLE_MARKS, SPACES, SUB_FLOATS, TABULAR_ENVS,
+    accent_named, accented, box_spec, citation_kind, front_matter_role, ignored_spec,
+    is_table_color, is_table_rule, is_text_wrapper, is_word_separator, symbol, wrapper_mark,
 };
 
 /// Nodes flattened to inline text, with the runs they carry recorded.
@@ -30,6 +30,7 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
     for node in nodes {
         match node {
             Node::Text(text) => out.push(text),
+            Node::Tab => out.space(),
             Node::Group(inner) => flatten_into(inner, macros, depth, out),
             Node::Math { text, .. } => {
                 let expanded = expand_math_raw(text, macros);
@@ -39,7 +40,7 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                 );
             }
             Node::Environment { name, body, .. } => {
-                if name.trim_end_matches('*') == "tabular" {
+                if TABULAR_ENVS.contains(&name.trim_end_matches('*')) {
                     flatten_into(tabular_cells(body), macros, depth, out);
                 } else {
                     flatten_into(body, macros, depth, out);
@@ -115,15 +116,19 @@ pub(super) fn flatten_macro(
         out.space();
         return;
     }
-    if INVISIBLE.contains(&name) || is_table_rule(name) || is_table_color(name) {
+    if INVISIBLE.contains(&name)
+        || is_table_rule(name)
+        || is_table_color(name)
+        || LONGTABLE_MARKS.contains(&name)
+    {
         return;
     }
     if name == "setcounter" {
         return;
     }
     match name {
-        " " | "\\" => out.space(),
-        "and" => out.push(", "),
+        " " | "\\" | "tabularnewline" => out.space(),
+        "and" | "And" | "AND" => out.push(", "),
         _ if is_text_wrapper(name) => flatten_text_wrapper(name, args, macros, depth, out),
         _ if citation_kind(name).is_some() => {
             flatten_citation(name, opt, opt2, args, macros, depth, out);
@@ -154,8 +159,52 @@ pub(super) fn flatten_macro(
         "footnote" | "marginpar" | "thanks" | "altaffiliation" => {
             flatten_footnote(args, macros, depth, out);
         }
-        "caption" => {
+        "verb" => {
+            let code = raw_args.first().map(String::as_str).unwrap_or("");
+            out.push_marked(code, Mark::style(pb::SpanStyle::Code));
+        }
+        "footnotemark" => {
+            let (key, marker) = match opt.map(str::trim).filter(|n| !n.is_empty()) {
+                Some(number) => (format!("footnote-{number}"), number.to_owned()),
+                None => macros.footnote_key(),
+            };
+            out.push_marked(
+                &marker,
+                Mark::reference(&key, pb::ReferenceKind::Footnote)
+                    .with_style(pb::SpanStyle::Superscript),
+            );
+        }
+        "footnotetext" => {
             if let Some(arg) = args.first() {
+                let text = flatten_nodes_at(arg, macros, depth);
+                if !text.is_empty() {
+                    let key = macros.footnote_text_key(opt);
+                    let note = Flattened::Footnote { key, text };
+                    macros.notes.borrow_mut().push(note);
+                }
+            }
+        }
+        "texorpdfstring" => {
+            if let Some(arg) = args.first() {
+                flatten_into(arg, macros, depth, out);
+            }
+        }
+        // The arguments before the last are geometry; what follows a front
+        // matter macro inside other text is a word of its own.
+        _ if box_spec(name).is_some() || matches!(name, "multicolumn" | "multirow") => {
+            if let Some(arg) = args.last() {
+                flatten_into(arg, macros, depth, out);
+            }
+        }
+        _ if front_matter_role(name).is_some() || SUB_FLOATS.contains(&name) => {
+            out.space();
+            for arg in args {
+                flatten_into(arg, macros, depth, out);
+                out.space();
+            }
+        }
+        "caption" | "captionof" => {
+            if let Some(arg) = args.last() {
                 let mut body = Inline::default();
                 flatten_into(arg, macros, depth, &mut body);
                 let text = body.take().0;
@@ -165,7 +214,9 @@ pub(super) fn flatten_macro(
             }
         }
         "label" => {}
-        _ if BARE_IGNORED.contains(&name) || GREEDY_IGNORED.contains(&name) => {}
+        _ if BARE_IGNORED.contains(&name)
+            || ignored_spec(name).is_some()
+            || ASSIGNED.contains(&name) => {}
         _ => flatten_custom_or_unknown(name, args, raw_args, macros, depth, out),
     }
 }
@@ -224,6 +275,10 @@ fn flatten_citation(
             .trim()
             .to_owned()
     };
+    let keys = flatten_nodes_at(arg, macros, depth);
+    if keys.trim_matches([',', ' ']).is_empty() {
+        return;
+    }
     let (prenote, postnote) = match (opt, opt2) {
         (Some(pre), Some(post)) => (flatten_note(pre), flatten_note(post)),
         (Some(post), None) => (String::new(), flatten_note(post)),
@@ -233,7 +288,6 @@ fn flatten_citation(
         out.push(&prenote);
         out.push(" ");
     }
-    let keys = flatten_nodes_at(arg, macros, depth);
     let mut emitted = false;
     for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
         if emitted {

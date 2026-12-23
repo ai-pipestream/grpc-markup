@@ -417,7 +417,8 @@ fn preamble_metadata_is_scanned_before_the_body() {
     );
     assert_eq!(title.as_deref(), Some("The Title"));
     assert_eq!(authors.len(), 1);
-    assert_eq!(flatten_nodes(authors[0], &Macros::default()), "Ada");
+    assert_eq!(authors[0].0, "author");
+    assert_eq!(flatten_nodes(authors[0].2, &Macros::default()), "Ada");
     assert_eq!(date.as_deref(), Some("1843"));
 }
 

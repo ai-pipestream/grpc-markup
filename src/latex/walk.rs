@@ -9,11 +9,13 @@ use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
 
 use super::flatten::{clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_nodes};
+use super::float::{Float, is_sub_float, label_in};
 use super::macros::{Flattened, Macros};
 use super::parser::{Node, Parser};
 use super::table::emit_tabular;
 use super::vocab::{
-    HEADINGS, MATH_ENVS, THEOREM_ENVS, is_paragraph_break, is_structural, layout_env_spec,
+    HEADINGS, MATH_ENVS, TABULAR_ENVS, THEOREM_ENVS, float_env, front_matter_role,
+    is_paragraph_break, is_picture, is_structural, layout_env_spec,
 };
 
 /// The counter of each enumerate level; LaTeX allows four levels.
@@ -40,11 +42,9 @@ pub(super) struct Walk<'w, 'e> {
     /// A `\label` seen inside running text, waiting for the block that
     /// text becomes.
     pub(super) pending_anchor: Option<String>,
-    /// The `\label` of the float being walked. A `figure` or `table`
-    /// environment's label names the float itself, not the caption that
-    /// happens to sit beside it, so it waits for the picture or the table
-    /// rather than being claimed by the block before it.
-    pub(super) float_anchor: Option<String>,
+    /// The floats being walked, outermost first. A caption and a label
+    /// name the float itself, so they wait here for its picture or table.
+    pub(super) floats: Vec<Float>,
     /// Nesting depth of the enumerate being walked, 0 outside any.
     pub(super) enumerate_depth: u32,
     /// Last printed number of the most recent enumerate at each level,
@@ -82,6 +82,7 @@ impl Walk<'_, '_> {
                         buffer.push(part);
                     }
                 }
+                Node::Tab => buffer.space(),
                 Node::Group(inner) => {
                     if text_only(inner) {
                         flatten_into(inner, &self.macros, 0, buffer);
@@ -180,6 +181,11 @@ impl Walk<'_, '_> {
         if name == "setcounter" {
             return Ok(());
         }
+        if is_sub_float(name) {
+            self.flush(buffer, ctx)?;
+            self.sub_float(name, opt, args, ctx)?;
+            return self.emit_flattened_notes();
+        }
         if is_structural(name) {
             let found = label_after(nodes, index, &self.macros);
             *claimed = found.as_ref().map(|(_, at)| *at);
@@ -194,34 +200,83 @@ impl Walk<'_, '_> {
                 );
                 anchor = Some(key);
             }
+            if name == "footnotetext" {
+                anchor = Some(self.macros.footnote_text_key(opt));
+            }
             self.flush(buffer, ctx)?;
             self.structural(name, opt, args, anchor)?;
             self.emit_flattened_notes()?;
+        } else if let Some(content) = args.last().filter(|content| !text_only(content)) {
+            // A picture or a table in a box or a styled argument.
+            self.flush(buffer, ctx)?;
+            self.nodes(content, ctx)?;
         } else {
             flatten_macro(name, opt, opt2, args, raw_args, &self.macros, 0, buffer);
         }
         Ok(())
     }
 
-    /// Emit each author in an `\author{A \and B}` group, draining any queued
-    /// author footnotes (`\thanks`, `\altaffiliation`) right after each author.
-    pub(super) fn emit_authors(&mut self, author_nodes: &[Node]) -> Result<(), ParseError> {
-        for segment in split_on_and(author_nodes) {
+    /// Emit the parts of a front matter macro, split at `\and`, each as a
+    /// block with its `role`. The footnotes met in a part (`\thanks`,
+    /// `\altaffiliation`) follow it, and a macro of another role inside it,
+    /// such as the `\email` of an institute, gets a block of its own.
+    pub(super) fn front_matter(
+        &mut self,
+        role: &str,
+        opt: Option<&str>,
+        nodes: &[Node],
+    ) -> Result<(), ParseError> {
+        let marker = opt.map(|raw| {
+            let nodes = self.macros.parse(raw);
+            flatten_nodes(&nodes, &self.macros)
+        });
+        let marker = marker.filter(|marker| is_marker(marker));
+        for segment in split_on_and(nodes) {
             let mut inline = Inline::default();
-            flatten_into(segment, &self.macros, 0, &mut inline);
-            let (text, spans) = inline.take();
-            if !text.is_empty() {
-                self.emitter.text_block(Block {
-                    label: pb::BlockLabel::Paragraph,
-                    role: "author".to_owned(),
-                    text,
-                    spans,
-                    ..Block::default()
-                })?;
+            if role != "author"
+                && let Some(marker) = &marker
+            {
+                inline.push(&format!("[{marker}] "));
             }
-            self.emit_flattened_notes()?;
+            for node in segment {
+                match node {
+                    Node::Macro {
+                        name, opt, args, ..
+                    } if front_matter_role(name).is_some() && !self.macros.overrides(name) => {
+                        self.front_matter_block(role, &mut inline)?;
+                        let inner = front_matter_role(name).expect("just matched");
+                        for arg in args {
+                            self.front_matter(inner, opt.as_deref(), arg)?;
+                        }
+                    }
+                    other => {
+                        flatten_into(std::slice::from_ref(other), &self.macros, 0, &mut inline);
+                    }
+                }
+            }
+            if role == "author"
+                && !inline.is_empty()
+                && let Some(marker) = &marker
+            {
+                inline.push(&format!(" [{marker}]"));
+            }
+            self.front_matter_block(role, &mut inline)?;
         }
         Ok(())
+    }
+
+    fn front_matter_block(&mut self, role: &str, inline: &mut Inline) -> Result<(), ParseError> {
+        let (text, spans) = inline.take();
+        if !text.is_empty() {
+            self.emitter.text_block(Block {
+                label: pb::BlockLabel::Paragraph,
+                role: role.to_owned(),
+                text,
+                spans,
+                ..Block::default()
+            })?;
+        }
+        self.emit_flattened_notes()
     }
 
     /// Emit the footnotes and captions the flattener met inside text it
@@ -230,6 +285,10 @@ impl Walk<'_, '_> {
     /// is.
     fn emit_flattened_notes(&mut self) -> Result<(), ParseError> {
         let notes = self.macros.notes.take();
+        self.emit_notes(notes)
+    }
+
+    pub(super) fn emit_notes(&mut self, notes: Vec<Flattened>) -> Result<(), ParseError> {
         for note in notes {
             match note {
                 Flattened::Footnote { key, text } => self.emitter.text_block(Block {
@@ -256,8 +315,15 @@ impl Walk<'_, '_> {
         args: &[Vec<Node>],
         anchor: Option<String>,
     ) -> Result<(), ParseError> {
+        let anchor = anchor.or_else(|| args.last().and_then(|arg| label_in(arg, &self.macros)));
+        if name == "author" || front_matter_role(name).is_some() {
+            let role = front_matter_role(name).unwrap_or(name);
+            return args
+                .iter()
+                .try_for_each(|arg| self.front_matter(role, opt, arg));
+        }
         let arg_text = args
-            .first()
+            .last()
             .map(|arg| flatten_nodes(arg, &self.macros))
             .unwrap_or_default();
         if let Some((_, level)) = HEADINGS.iter().find(|(heading, _)| *heading == name) {
@@ -274,37 +340,47 @@ impl Walk<'_, '_> {
         }
         match name {
             "title" => self.emit_title(arg_text),
-            "author" => {
-                if let Some(arg) = args.first() {
-                    self.emit_authors(arg)?;
-                }
-                Ok(())
-            }
             "date" if !arg_text.is_empty() => self.emitter.text_block(Block {
                 label: pb::BlockLabel::Paragraph,
                 role: name.to_owned(),
                 text: arg_text,
                 ..Block::default()
             }),
-            "caption" if !arg_text.is_empty() => self.emitter.text_block(Block {
+            "caption" | "captionof" if !arg_text.is_empty() => self.emitter.text_block(Block {
                 label: pb::BlockLabel::Caption,
                 text: arg_text,
                 anchor_id: anchor,
                 ..Block::default()
             }),
-            "footnote" | "marginpar" if !arg_text.is_empty() => self.emitter.text_block(Block {
-                label: pb::BlockLabel::Footnote,
-                text: arg_text,
-                anchor_id: anchor,
-                ..Block::default()
-            }),
-            "includegraphics" if !arg_text.is_empty() => self.emitter.image(Image {
+            "footnote" | "footnotetext" | "marginpar" if !arg_text.is_empty() => {
+                self.emitter.text_block(Block {
+                    label: pb::BlockLabel::Footnote,
+                    text: arg_text,
+                    anchor_id: anchor,
+                    ..Block::default()
+                })
+            }
+            "includegraphics" if !arg_text.is_empty() => self.float_image(Image {
                 src: arg_text,
                 width: graphics_option(opt, "width"),
                 height: graphics_option(opt, "height"),
-                anchor_id: self.float_anchor.take().or(anchor),
+                anchor_id: anchor,
                 ..Image::default()
             }),
+            _ if is_picture(name) && !arg_text.is_empty() => {
+                // `\epsfig{file=a.eps,width=5cm}` holds path and size in one
+                // argument; the other old forms hold the path alone.
+                let option = |key| graphics_option(Some(&arg_text), key);
+                self.float_image(Image {
+                    src: option("file")
+                        .or_else(|| option("figure"))
+                        .unwrap_or_else(|| arg_text.clone()),
+                    width: option("width"),
+                    height: option("height"),
+                    anchor_id: anchor,
+                    ..Image::default()
+                })
+            }
             "input" | "include" => {
                 self.emitter.warn(
                     pb::WarningCode::UnmappedConstruct,
@@ -348,6 +424,9 @@ impl Walk<'_, '_> {
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
         let base = name.trim_end_matches('*');
+        if let Some((kind, always)) = float_env(base) {
+            return self.float(kind, always, body, ctx);
+        }
         if layout_env_spec(name)
             .or_else(|| layout_env_spec(base))
             .is_some()
@@ -355,19 +434,7 @@ impl Walk<'_, '_> {
             return self.nodes(body, ctx);
         }
         match base {
-            "document" | "subequations" | "center" => self.nodes(body, ctx),
-            // A float's `\label` names the float. The label node comes out
-            // of the body so the caption beside it cannot claim it, and the
-            // picture or the table inside takes it instead.
-            "figure" | "figure*" | "table" | "table*" => {
-                let (body, anchor) = take_float_label(body, &self.macros);
-                self.float_anchor = anchor;
-                let result = self.nodes(&body, ctx);
-                // A float with no picture and no table has nothing to
-                // anchor; the key does not leak into the next one.
-                self.float_anchor = None;
-                result
-            }
+            "document" | "subequations" => self.nodes(body, ctx),
             "abstract" => {
                 self.emitter.text_block(Block {
                     label: pb::BlockLabel::SectionHeader,
@@ -379,7 +446,7 @@ impl Walk<'_, '_> {
                 self.nodes(body, ctx)
             }
             _ if MATH_ENVS.contains(&base) => self.formula(raw, None),
-            _ if THEOREM_ENVS.contains(&base) => {
+            _ if self.macros.theorems.contains_key(base) || THEOREM_ENVS.contains(&base) => {
                 self.emit_theorem_lead(base, opt, false)?;
                 self.nodes(body, ctx)
             }
@@ -398,7 +465,11 @@ impl Walk<'_, '_> {
             "itemize" => self.list(body, false, None, ctx),
             "enumerate" => self.list(body, true, opt, ctx),
             "description" => self.list(body, false, None, ctx),
-            "tabular" => emit_tabular(self.emitter, &self.macros, &mut self.float_anchor, body),
+            _ if TABULAR_ENVS.contains(&base) => {
+                let (body, table, notes) = self.float_table(body);
+                emit_tabular(self.emitter, &self.macros, table, &body)?;
+                self.emit_notes(notes)
+            }
             "verbatim" | "lstlisting" | "minted" => self.emit_code_env(base, opt, arg, raw),
             "tikzpicture" => self.emit_tikz_env(raw),
             "thebibliography" => {
@@ -417,6 +488,16 @@ impl Walk<'_, '_> {
                     pb::WarningCode::UnmappedConstruct,
                     &format!("environment `{base}` has no mapping; its body was kept"),
                 );
+                if let Some(note) = opt.filter(|opt| !is_layout_option(opt)) {
+                    let note = self.macros.parse(note);
+                    self.nodes(&note, ctx)?;
+                }
+                if body
+                    .iter()
+                    .any(|node| matches!(node, Node::Macro { name, .. } if name == "item"))
+                {
+                    return self.list(body, false, None, ctx);
+                }
                 self.nodes(body, ctx)
             }
         }
@@ -486,11 +567,7 @@ impl Walk<'_, '_> {
         proof: bool,
     ) -> Result<(), ParseError> {
         let note = opt
-            .map(|raw| {
-                let nodes =
-                    Parser::with_custom(raw, Cancel::default(), &self.macros.defs).nodes(None);
-                flatten_nodes(&nodes, &self.macros)
-            })
+            .map(|raw| flatten_nodes(&self.macros.parse(raw), &self.macros))
             .filter(|text| !text.is_empty());
         let text = if proof {
             match note {
@@ -499,7 +576,14 @@ impl Walk<'_, '_> {
                 None => "Proof.".to_owned(),
             }
         } else {
-            let mut lead = base.to_owned();
+            // The document's own title for the environment, or its name.
+            let title = self
+                .macros
+                .theorems
+                .get(base)
+                .map(|title| flatten_nodes(&self.macros.parse(title), &self.macros))
+                .filter(|title| !title.is_empty());
+            let mut lead = title.unwrap_or_else(|| base.to_owned());
             if let Some(first) = lead.get_mut(..1) {
                 first.make_ascii_uppercase();
             }
@@ -635,10 +719,7 @@ impl Walk<'_, '_> {
                     self.bib_entry(&mut current, key.take())?;
                 }
                 in_item = true;
-                key = args
-                    .first()
-                    .map(|arg| flatten_nodes(arg, &self.macros))
-                    .filter(|key| !key.is_empty());
+                key = label_key(args, &self.macros);
                 continue;
             }
             flatten_into(std::slice::from_ref(node), &self.macros, 0, &mut current);
@@ -717,12 +798,18 @@ impl Walk<'_, '_> {
     }
 }
 
+/// True for the separators between authors; the capital forms are those of
+/// conference styles.
+fn is_author_break(name: &str) -> bool {
+    matches!(name, "and" | "And" | "AND")
+}
+
 /// Split an `\author{...}` node list on top-level `\and` separators.
 fn split_on_and(nodes: &[Node]) -> Vec<&[Node]> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     for (index, node) in nodes.iter().enumerate() {
-        if matches!(node, Node::Macro { name, .. } if name == "and") {
+        if matches!(node, Node::Macro { name, .. } if is_author_break(name)) {
             segments.push(&nodes[start..index]);
             start = index + 1;
         }
@@ -811,26 +898,22 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-/// Split a float's body from the `\label` that names it.
-///
-/// The label may sit anywhere in the body, and in practice sits after the
-/// caption, which is exactly why it cannot be left there: the caption would
-/// claim it and a `\ref` to the figure would point at its caption text.
-fn take_float_label(body: &[Node], macros: &Macros) -> (Vec<Node>, Option<String>) {
-    let found = body.iter().position(|node| {
-        matches!(node, Node::Macro { name, args, .. }
-            if name == "label" && label_key(args, macros).is_some())
-    });
-    let Some(at) = found else {
-        return (body.to_vec(), None);
-    };
-    let key = match &body[at] {
-        Node::Macro { args, .. } => label_key(args, macros),
-        _ => None,
-    };
-    let mut kept = body.to_vec();
-    kept.remove(at);
-    (kept, key)
+/// True for the marker that ties an author to an affiliation (`1`, `a,b`)
+/// or an ORCID, as opposed to a short form of the name.
+fn is_marker(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_digit())
+        || (!text.is_empty() && text.split(',').all(|part| is_letter(part.trim())))
+}
+
+fn is_letter(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+}
+
+/// True when the bracket of an environment places it (`[htbp]`) or sets
+/// `key=value` options, and is not a note the reader sees.
+fn is_layout_option(opt: &str) -> bool {
+    opt.contains('=') || opt.trim().chars().all(|c| "htbpH!".contains(c))
 }
 
 /// One key of an `\includegraphics` option list, verbatim.
@@ -850,7 +933,7 @@ fn graphics_option(options: Option<&str>, key: &str) -> Option<String> {
 }
 
 /// The `\label` key of a label macro's argument.
-fn label_key(args: &[Vec<Node>], macros: &Macros) -> Option<String> {
+pub(super) fn label_key(args: &[Vec<Node>], macros: &Macros) -> Option<String> {
     args.first()
         .map(|arg| flatten_nodes(arg, macros))
         .filter(|key| !key.is_empty())
@@ -1001,18 +1084,20 @@ fn parse_int(text: &str) -> Option<i32> {
     text.parse().ok()
 }
 
-/// True when a group holds only inline content, docling's
-/// `_is_text_only_group`.
+/// True when nodes hold only inline content.
 fn text_only(nodes: &[Node]) -> bool {
     nodes.iter().all(|node| match node {
         Node::Environment { .. } => false,
         Node::Group(inner) => text_only(inner),
-        Node::Macro { name, .. } => {
+        Node::Macro { name, args, .. } => {
             !HEADINGS.iter().any(|(heading, _)| *heading == name)
                 && !matches!(
                     name.as_str(),
-                    "title" | "author" | "caption" | "footnote" | "includegraphics"
+                    "title" | "author" | "caption" | "captionof" | "footnote"
                 )
+                && !is_picture(name)
+                && !is_sub_float(name)
+                && args.iter().all(|arg| text_only(arg))
         }
         _ => true,
     })

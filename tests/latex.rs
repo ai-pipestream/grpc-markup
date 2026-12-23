@@ -1680,7 +1680,7 @@ async fn a_proof_note_that_ends_in_punctuation_gets_no_second_stop() {
         ("proof", "Why?", "Why?"),
         ("proof", "Done!", "Done!"),
         ("proof", "Case 1:", "Case 1:"),
-        ("proof", "``Why?''", "``Why?''"),
+        ("proof", "``Why?''", "“Why?”"),
         ("proof", "Lemma (a)", "Lemma (a)."),
     ] {
         let latex = format!(
