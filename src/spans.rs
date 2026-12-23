@@ -168,11 +168,12 @@ impl Mark {
     }
 }
 
-/// What no space follows.
-const OPENING: &str = "([{“‘«„¿¡（［｛「『【〈《";
+/// What no space follows. Quotation marks that open in one language and close
+/// in another are in neither list.
+const OPENING: &str = "([{„¿¡（［｛「『【〈《";
 
 /// What no space comes before.
-const CLOSING: &str = ",.;:!?)]}%…”’»，．；：！？、。）］｝」』】〉》";
+const CLOSING: &str = ",.;:!?)]}%…’，．；：！？、。）］｝」』】〉》";
 
 /// One inline text being flattened, with the runs recorded.
 #[derive(Debug, Default)]

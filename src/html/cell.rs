@@ -537,14 +537,6 @@ pub(super) fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, text: Tex
     }
 }
 
-/// True for a `<picture>` that shows something: its `<img>`.
-fn holds_an_img(element: &ElementRef<'_>, name: &str) -> bool {
-    name == "picture"
-        && element
-            .child_elements()
-            .any(|child| child.value().name().eq_ignore_ascii_case("img"))
-}
-
 /// One element's contribution to a cell block's runs: its own mark over
 /// the run it covers, or its text flattened in with word boundaries.
 fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
@@ -559,8 +551,22 @@ fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
         }
         return;
     }
-    if text == Text::Caption && (name == "img" || holds_an_img(element, &name)) {
+    if text == Text::Caption && name == "img" {
         inline.part();
+        return;
+    }
+    if text == Text::Caption && name == "picture" {
+        // The blanks between its sources are no part of the line. One that
+        // is never closed holds the rest of the caption.
+        for node in element.children() {
+            if let Some(child) = ElementRef::wrap(node) {
+                cell_run_element(&child, inline, text);
+            } else if let Node::Text(run) = node.value()
+                && !run.trim().is_empty()
+            {
+                inline.push(run);
+            }
+        }
         return;
     }
     if name == "br" {

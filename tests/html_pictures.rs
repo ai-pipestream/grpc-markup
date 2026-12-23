@@ -491,6 +491,8 @@ async fn a_picture_parts_the_words_on_its_two_sides() {
         "<object data=c.png type=image/png></object>",
         "<embed src=c.png>",
         "<picture>\n<source srcset=q.webp>\n<img src=b.png>\n</picture>",
+        // Never closed, it holds the rest of the caption.
+        "<picture>\n<img src=b.png>",
     ] {
         for (before, after, expected) in [
             ("<span>Photo</span>", "<span>Ann</span>", "Photo Ann"),
@@ -503,6 +505,13 @@ async fn a_picture_parts_the_words_on_its_two_sides() {
             ("Skyline", "<b>© Ann</b>", "Skyline © Ann"),
             ("Skyline", "– Ann", "Skyline – Ann"),
             ("He said", "“yes”", "He said “yes”"),
+            (
+                "Der Film „Metropolis“",
+                "von Lang",
+                "Der Film „Metropolis“ von Lang",
+            ),
+            ("Der Film", "»Metropolis«", "Der Film »Metropolis«"),
+            ("Hon säger", "”ja”", "Hon säger ”ja”"),
             ("「", "東京", "「東京"),
             ("", "Ann", "Ann"),
         ] {
