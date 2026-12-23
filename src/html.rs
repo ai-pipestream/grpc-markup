@@ -29,19 +29,22 @@
 //!   start` attribute). `dl` maps `dt` / `dd` to list
 //!   items with the proto's own `definition-term` role vocabulary.
 //! - `table` streams with `thead` cells and `th` flagged as headers,
-//!   `rowspan` / `colspan` honored through an occupancy grid, the
+//!   `rowspan` / `colspan` honored through an occupancy grid (see
+//!   `table::table_rows` for the rows without cells of their own), the
 //!   `<caption>` element on `TableStart`, `<colgroup>` / `<col>` geometry
 //!   as the table's column specs, and each cell's own `align` / `valign`.
 //!   A cell's text is flattened as always; a *rich* cell — one holding a
-//!   nested table, a list, a heading, a `pre` with inline structure, or
+//!   nested table, a list, a heading, a picture, a `pre` with inline
+//!   structure, or
 //!   `u`/`ins`/`sub`/`sup` formatting — also carries its structure as
 //!   `CellBlock`s on the cell, because no block events may stream between
 //!   a `TableRow` and its `TableEnd`.
 //! - `pre` keeps its text verbatim as `BLOCK_LABEL_CODE` with a
 //!   `language-*` class as the declared language.
 //! - `img` becomes an `ImageBlock` (`src`, `alt`, `title` verbatim, never
-//!   fetched; a `srcset` with no `src` lends its first candidate); a
-//!   `figure`'s `figcaption` follows as a `CAPTION` block. An `<a>` whose
+//!   fetched; a `srcset` with no `src` lends its first candidate), with a
+//!   `CAPTION` block right after it: the `figcaption` for the first image
+//!   of a `figure`, the alternative text for any other. An `<a>` whose
 //!   only content is the image lends the block its `href`, and a caption
 //!   that merely holds links carries the first one's target; the anchor
 //!   text stays inline either way. The other ways a
@@ -55,7 +58,8 @@
 //! - `details` descends and `summary` / `address` keep their name in
 //!   `role`.
 //! - `script`, `style`, `head` content and form controls never become
-//!   text.
+//!   text, and neither does an element the page hides (`hidden`, or an
+//!   inline `display: none` / `visibility: hidden`).
 //!
 //! Warnings: an element with no mapping has its text flattened into the
 //! enclosing block and one `WARNING_CODE_UNMAPPED_CONSTRUCT` aggregated per
@@ -73,8 +77,10 @@ use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
 
 mod cell;
+mod hidden;
 mod table;
 
+use hidden::drop_hidden;
 use table::{column_specs, table_rows};
 
 /// One aggregated `UNMAPPED_CONSTRUCT` per element name in
@@ -160,6 +166,17 @@ pub const MAX_ELEMENT_DEPTH: usize = 256;
 /// rather than rejects, and every repair it reports becomes a warning.
 pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut html = parse_document(text, emitter.cancel())?;
+    let hidden = drop_hidden(&mut html);
+    emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        "hidden HTML elements left out",
+        hidden.elements,
+    );
+    emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        "a hidden html or body element was read as shown",
+        hidden.page,
+    );
     let flattened = flatten_deep_subtrees(&mut html);
     emitter.warn_n(
         pb::WarningCode::UnmappedConstruct,
@@ -213,6 +230,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut walk = Walk {
         emitter,
         title_taken: false,
+        figcaptions: Vec::new(),
         quote_depth: 0,
         in_heading: false,
         buffer: None,
@@ -394,9 +412,12 @@ fn anchor_of(element: &ElementRef<'_>) -> Option<String> {
 }
 
 /// The walk state of one document.
-struct Walk<'w, 'e> {
+struct Walk<'w, 'e, 'd> {
     emitter: &'w mut Emitter<'e>,
     title_taken: bool,
+    /// The captions of the figure being walked, until its first image takes
+    /// them.
+    figcaptions: Vec<ElementRef<'d>>,
     quote_depth: u32,
     /// Whether a heading's subtree is being flattened: a block container
     /// met there is part of the heading's text, not a block of its own.
@@ -405,10 +426,10 @@ struct Walk<'w, 'e> {
     buffer: Option<Inline>,
 }
 
-impl Walk<'_, '_> {
+impl<'d> Walk<'_, '_, 'd> {
     /// Walk the children of a container, flushing loose inline text as
     /// paragraphs at block boundaries — docling's `_walk` in miniature.
-    fn container(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn container(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         for node in element.children() {
             match node.value() {
                 Node::Text(text) => {
@@ -425,7 +446,7 @@ impl Walk<'_, '_> {
     }
 
     /// Dispatch one element.
-    fn element(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn element(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let name_owned = element.value().name().to_ascii_lowercase();
         let name = name_owned.as_str();
         if SKIPPED.contains(&name) {
@@ -539,7 +560,7 @@ impl Walk<'_, '_> {
     /// An inline element: its text flows into the current buffer, and the
     /// run it covers is recorded. A nested block (invalid but common)
     /// flushes and dispatches.
-    fn inline(&mut self, element: &ElementRef<'_>, name: &str) -> Result<(), ParseError> {
+    fn inline(&mut self, element: &ElementRef<'d>, name: &str) -> Result<(), ParseError> {
         // An <a> whose only content is one image is a link on the picture,
         // not on prose: the href rides on the ImageBlock. Text beside the
         // image keeps the link a prose link instead.
@@ -621,7 +642,7 @@ impl Walk<'_, '_> {
         })
     }
 
-    fn heading(&mut self, element: &ElementRef<'_>, name: &str) -> Result<(), ParseError> {
+    fn heading(&mut self, element: &ElementRef<'d>, name: &str) -> Result<(), ParseError> {
         // A heading's text is everything written between its tags, the
         // way a reader sees it: the `<div>`s and `<p>`s a page builder
         // nests inside one (html5ever keeps them there) flatten into the
@@ -651,7 +672,7 @@ impl Walk<'_, '_> {
         })
     }
 
-    fn paragraph(&mut self, element: &ElementRef<'_>, role: &str) -> Result<(), ParseError> {
+    fn paragraph(&mut self, element: &ElementRef<'d>, role: &str) -> Result<(), ParseError> {
         let (text, spans, hyperlink) = self.flatten(element)?;
         if text.is_empty() {
             return Ok(());
@@ -677,7 +698,7 @@ impl Walk<'_, '_> {
     /// contain before the text itself.
     fn flatten(
         &mut self,
-        element: &ElementRef<'_>,
+        element: &ElementRef<'d>,
     ) -> Result<(String, Vec<pb::InlineSpan>, Option<String>), ParseError> {
         let outer = self.buffer.take();
         self.buffer = Some(Inline::default());
@@ -698,7 +719,7 @@ impl Walk<'_, '_> {
         Ok((text, spans, hyperlink))
     }
 
-    fn pre(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn pre(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let raw = text_of(element);
         let text = raw
             .strip_prefix('\n')
@@ -721,7 +742,7 @@ impl Walk<'_, '_> {
 
     fn list(
         &mut self,
-        element: &ElementRef<'_>,
+        element: &ElementRef<'d>,
         ordered: bool,
         depth: u32,
     ) -> Result<(), ParseError> {
@@ -760,7 +781,7 @@ impl Walk<'_, '_> {
     /// One `li`: its inline text is the item, nested blocks follow it.
     fn list_item(
         &mut self,
-        li: &ElementRef<'_>,
+        li: &ElementRef<'d>,
         ordered: bool,
         depth: u32,
         marker: Option<String>,
@@ -855,7 +876,7 @@ impl Walk<'_, '_> {
 
     /// `dl`: terms and descriptions as list items with the proto's own
     /// role vocabulary, descriptions nested one deeper than their term.
-    fn definition_list(&mut self, element: &ElementRef<'_>, depth: u32) -> Result<(), ParseError> {
+    fn definition_list(&mut self, element: &ElementRef<'d>, depth: u32) -> Result<(), ParseError> {
         for child in element.child_elements() {
             let (role, item_depth) = match child.value().name() {
                 "dt" => ("definition-term", depth),
@@ -889,7 +910,7 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    fn table(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn table(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let caption = child_element(element, "caption")
             .map(|caption| collapse(&text_of(&caption)))
             .filter(|caption| !caption.is_empty());
@@ -900,39 +921,65 @@ impl Walk<'_, '_> {
         })?;
         let source = self.emitter.source().clone();
         for row in table_rows(element, &source) {
-            self.emitter.table_row(row.is_header, row.cells)?;
+            self.emitter
+                .table_row_at(row.row_index, row.is_header, row.cells)?;
         }
         self.emitter.table_end()
     }
 
-    /// `figure`: the image first, its `figcaption` as a following caption
-    /// block, anything else as ordinary content.
-    fn figure(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
-        for child in element.child_elements() {
-            match child.value().name() {
-                "img" => self.image(&child)?,
-                "figcaption" => {
-                    let (text, spans, hyperlink) = self.flatten(&child)?;
-                    if !text.is_empty() {
-                        // A caption that is one link carries it as the
-                        // block's own; a caption that merely holds links
-                        // names the first of them as the picture's target.
-                        // The anchor text stays inline either way.
-                        let hyperlink = hyperlink.or_else(|| first_href(&child));
-                        self.emit(Block {
-                            label: pb::BlockLabel::Caption,
-                            text,
-                            hyperlink,
-                            spans,
-                            anchor_id: anchor_of(&child),
-                            ..Block::default()
-                        })?;
-                    }
-                }
-                _ => self.element(&child)?,
+    /// `figure`: its content in order, with every `figcaption` right after
+    /// the first image wherever the source wrote it, or last when the
+    /// figure holds no image. HTML allows one; a second keeps its text, and
+    /// only the first is the caption of the picture.
+    fn figure(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        let outer = std::mem::replace(&mut self.figcaptions, figcaptions(element));
+        for node in element.children() {
+            if let Node::Text(text) = node.value() {
+                self.buffer.get_or_insert_default().push(text);
+            } else if let Some(child) = ElementRef::wrap(node)
+                && child.value().name() != "figcaption"
+            {
+                self.element(&child)?;
             }
         }
-        self.flush()
+        self.flush()?;
+        let unclaimed = std::mem::replace(&mut self.figcaptions, outer);
+        unclaimed
+            .iter()
+            .try_for_each(|caption| self.caption(caption))
+    }
+
+    /// One `figcaption` as a caption block.
+    fn caption(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        let (text, spans, hyperlink) = self.flatten(element)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        // A caption that is one link carries it as the block's own; a
+        // caption that merely holds links names the first of them as the
+        // picture's target. The anchor text stays inline either way.
+        let hyperlink = hyperlink.or_else(|| first_href(element));
+        self.emit(Block {
+            label: pb::BlockLabel::Caption,
+            text,
+            hyperlink,
+            spans,
+            anchor_id: anchor_of(element),
+            ..Block::default()
+        })
+    }
+
+    /// Send one picture and the caption that belongs to it: the waiting
+    /// `figcaption`s, else `alt`.
+    fn picture(&mut self, image: Image, alt: Option<Block>) -> Result<(), ParseError> {
+        self.emitter.image(image)?;
+        let captions = std::mem::take(&mut self.figcaptions);
+        if captions.is_empty() {
+            return alt.map_or(Ok(()), |caption| self.emit(caption));
+        }
+        captions
+            .iter()
+            .try_for_each(|caption| self.caption(caption))
     }
 
     /// The pictures an element other than `<img>` places, if any. A source
@@ -943,25 +990,57 @@ impl Walk<'_, '_> {
         if images.peek().is_some() {
             self.flush()?;
         }
-        images.try_for_each(|image| self.emitter.image(image))
+        images.try_for_each(|image| self.picture(image, None))
     }
 
-    fn image(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
-        if let Some(image) = image_block(element) {
-            self.emitter.image(image)?;
-        }
-        Ok(())
+    fn image(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        image_block(element).map_or(Ok(()), |image| {
+            let alt = alt_caption(&image);
+            self.picture(image, alt)
+        })
     }
 
     /// The one image of an `<a>` that holds nothing else: the link belongs
     /// to the picture, so the href rides on the block rather than on a
     /// text run.
-    fn linked_image(&mut self, element: &ElementRef<'_>, href: &str) -> Result<(), ParseError> {
+    fn linked_image(&mut self, element: &ElementRef<'d>, href: &str) -> Result<(), ParseError> {
         if let Some(mut image) = image_block(element) {
             image.hyperlink = Some(href.to_owned());
-            self.emitter.image(image)?;
+            let alt = alt_caption(&image);
+            self.picture(image, alt)?;
         }
         Ok(())
+    }
+}
+
+/// The captions a figure declares, blank ones left out.
+fn figcaptions<'d>(figure: &ElementRef<'d>) -> Vec<ElementRef<'d>> {
+    figure
+        .child_elements()
+        .filter(|child| child.value().name() == "figcaption")
+        .filter(|caption| caption.text().any(|run| !run.trim().is_empty()))
+        .collect()
+}
+
+/// The caption an `<img>`'s alternative text makes, when it has one.
+fn alt_caption(image: &Image) -> Option<Block> {
+    let text = collapse(&image.alt);
+    (!text.is_empty()).then(|| Block {
+        label: pb::BlockLabel::Caption,
+        text,
+        hyperlink: image.hyperlink.clone(),
+        ..Block::default()
+    })
+}
+
+/// The pictures one element places itself, not those of its children.
+fn own_pictures(element: &ElementRef<'_>) -> Vec<Image> {
+    match element.value().name() {
+        "img" => image_block(element).into_iter().collect(),
+        "svg" => svg_pictures(element).into_iter().collect(),
+        "object" => embedded_picture(element, "data").into_iter().collect(),
+        "embed" => embedded_picture(element, "src").into_iter().collect(),
+        _ => Vec::new(),
     }
 }
 

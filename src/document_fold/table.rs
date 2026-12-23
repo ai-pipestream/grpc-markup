@@ -233,7 +233,7 @@ impl DocumentFold {
     }
 
     /// A rich cell's blocks as the group the cell's `ref` points at:
-    /// docling's RichTableCell shape, where the flat cell text stays the
+    /// the shape of a rich table cell, where the flat cell text stays the
     /// display text and the structure survives as real items.
     ///
     /// Returns the group's arena index. The group's parent is the owning
@@ -255,33 +255,44 @@ impl DocumentFold {
             label_raw: Some(RICH_CELL_GROUP.to_owned()),
             ..doc::GroupItem::default()
         });
+        let mut picture = None;
         for block in blocks {
             // Each child links itself into the group, in block order.
-            self.cell_block(block, &self_ref);
+            let item_ref = self.cell_block(block, &self_ref);
+            let is_caption = matches!(
+                block.kind.as_ref(),
+                Some(pb::cell_block::Kind::Text(text)) if text.label == pb::BlockLabel::Caption as i32
+            );
+            // A caption belongs to the picture right before it.
+            if is_caption
+                && let Some(picture) = picture.take().and_then(|at: String| self.picture_at(&at))
+            {
+                picture.captions.extend(item_ref.as_deref().map(reference));
+            }
+            picture = item_ref.filter(|at| at.starts_with("#/pictures/"));
         }
         index
     }
 
-    /// One cell block as a real item under the cell's group.
-    fn cell_block(&mut self, block: &pb::CellBlock, parent: &str) {
-        match block.kind.as_ref() {
-            Some(pb::cell_block::Kind::Text(text)) => {
-                self.cell_text(text, parent);
+    /// One cell block as a real item under the cell's group, returning the
+    /// ref of the text or picture it became.
+    fn cell_block(&mut self, block: &pb::CellBlock, parent: &str) -> Option<String> {
+        match block.kind.as_ref()? {
+            pb::cell_block::Kind::Text(text) => Some(self.cell_text(text, parent)),
+            pb::cell_block::Kind::Image(image) => {
+                Some(self.append_picture(image, parent, Vec::new()))
             }
-            Some(pb::cell_block::Kind::Image(image)) => {
-                self.append_picture(image, parent, Vec::new());
-            }
-            Some(pb::cell_block::Kind::Table(table)) => {
+            pb::cell_block::Kind::Table(table) => {
                 self.cell_table(table, parent);
+                None
             }
-            None => {}
         }
     }
 
     /// A text block of a rich cell: the same fold as a streamed block,
     /// minus the document-level state (heading ladder, list stack, caption
     /// adjacency) a cell never joins.
-    fn cell_text(&mut self, block: &pb::TextBlock, parent: &str) {
+    fn cell_text(&mut self, block: &pb::TextBlock, parent: &str) -> String {
         let label = pb::BlockLabel::try_from(block.label).unwrap_or_default();
         let self_ref = format!("#/texts/{}", self.document.texts.len());
         let base = self.text_base(&self_ref, parent, block, doc_label(label));
@@ -292,6 +303,7 @@ impl DocumentFold {
         });
         self.register_refs(index, &self_ref, block);
         self.link_child(parent, &self_ref);
+        self_ref
     }
 
     /// A table nested in a rich cell, folded as a real table item child of
@@ -479,7 +491,7 @@ struct Lane {
 /// the backstop for a source that states overlapping offsets outright, so
 /// that the two shapes agree with each other and with the offsets.
 ///
-/// `grid` is docling's dense reading of those cells: `num_rows` rows of
+/// `grid` is the dense reading of those cells: `num_rows` rows of
 /// `num_cols` entries, each the cell whose span covers that position (the
 /// same cell repeated across every position it spans, rows included), or
 /// an empty single-position cell where no span reaches. A renderer walks
@@ -621,7 +633,7 @@ fn dense_grid(cells: &[doc::TableCell], num_rows: usize, num_cols: usize) -> Vec
 }
 
 /// The empty cell a dense grid shows at a position no span reaches:
-/// docling's own filler, one row by one column, with nothing in it.
+/// one row by one column, with nothing in it.
 fn filler_cell(row: usize, col: usize) -> doc::TableCell {
     let (row, col) = (int_from_usize(row), int_from_usize(col));
     doc::TableCell {

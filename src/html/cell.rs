@@ -8,8 +8,8 @@ use scraper::node::Node;
 
 use super::table::cell_table;
 use super::{
-    CONTAINERS, SKIPPED, anchor_of, child_element, image_block, inline_mark, language_class,
-    link_mark,
+    CONTAINERS, SKIPPED, alt_caption, anchor_of, child_element, figcaptions, first_href,
+    inline_mark, language_class, link_mark, own_pictures,
 };
 use crate::parse::Image;
 use crate::proto::v1 as pb;
@@ -70,20 +70,22 @@ fn cell_children(element: &ElementRef<'_>, inline: &mut Inline) {
 }
 
 /// Whether a cell is rich: it holds nested block structure (a table, a
-/// list, a heading, a `pre` with inline structure inside it) or the
-/// inline formatting a flat projection cannot say (`u`, `ins`, `sub`,
-/// `sup`). This is docling's rule for when a cell's content becomes a
-/// group of blocks rather than flat text alone.
+/// list, a heading, a picture, a `pre` with inline structure inside it) or
+/// the inline formatting a flat projection cannot say (`u`, `ins`, `sub`,
+/// `sup`). Then its content becomes a group of blocks beside the flat text.
 pub(super) fn is_rich_cell(cell: &ElementRef<'_>) -> bool {
     let mut stack: Vec<ElementRef<'_>> = cell.child_elements().collect();
     while let Some(element) = stack.pop() {
         let name = element.value().name();
         match name {
+            _ if SKIPPED.contains(&name) => {}
             "table" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "u" | "ins"
             | "sub" | "sup" => return true,
             // A `pre` is a code block, which flat text carries; one holding
             // inline elements has structure the flat text cannot say.
             "pre" if element.child_elements().next().is_some() => return true,
+            _ if !own_pictures(&element).is_empty() => return true,
+            "svg" => {}
             _ => stack.extend(element.child_elements()),
         }
     }
@@ -91,8 +93,8 @@ pub(super) fn is_rich_cell(cell: &ElementRef<'_>) -> bool {
 }
 
 /// A rich cell's content as cell blocks: the nested tables, lists,
-/// headings and structured code the flat text flattens away, with the
-/// prose between them as paragraphs.
+/// headings, pictures and structured code the flat text flattens away, with
+/// the prose between them as paragraphs, all in document order.
 ///
 /// This is a second, structured walk beside the flat one, and it emits
 /// nothing: no block events may stream between a `TableRow` and its
@@ -101,114 +103,248 @@ pub(super) fn cell_blocks(
     cell: &ElementRef<'_>,
     source: &pb::CollectorSource,
 ) -> Vec<pb::CellBlock> {
-    let mut walk = CellBlocks::default();
-    walk.children(cell, source);
-    walk.flush(source);
+    let mut walk = CellBlocks {
+        source,
+        blocks: Vec::new(),
+        inline: Inline::default(),
+        item: None,
+        figcaptions: Vec::new(),
+        href: None,
+    };
+    walk.children(cell);
+    walk.flush();
     walk.blocks
 }
 
-/// The accumulating state of the structured cell walk: the blocks built
-/// so far and the prose collected since the last block boundary.
-#[derive(Default)]
-struct CellBlocks {
+/// The state of the structured cell walk.
+struct CellBlocks<'s, 'd> {
+    source: &'s pb::CollectorSource,
+    /// The blocks built so far.
     blocks: Vec<pb::CellBlock>,
+    /// The prose collected since the last block boundary.
     inline: Inline,
+    /// The list item the next prose is the text of; its text is empty.
+    item: Option<pb::TextBlock>,
+    /// The captions of the figure being walked, until its first image takes
+    /// them.
+    figcaptions: Vec<ElementRef<'d>>,
+    /// The destination of the link around the walk.
+    href: Option<&'d str>,
 }
 
-impl CellBlocks {
+impl<'d> CellBlocks<'_, 'd> {
     /// One level of a rich cell's content: block elements become blocks,
     /// everything between them collects as prose.
-    fn children(&mut self, element: &ElementRef<'_>, source: &pb::CollectorSource) {
+    fn children(&mut self, element: &ElementRef<'d>) {
         for node in element.children() {
-            match node.value() {
-                Node::Text(text) => self.inline.push(text),
-                Node::Element(_) => {
-                    let child = ElementRef::wrap(node).expect("an element node wraps");
-                    let name = child.value().name().to_ascii_lowercase();
-                    match name.as_str() {
-                        _ if SKIPPED.contains(&name.as_str()) => {}
-                        "table" => {
-                            self.flush(source);
-                            self.blocks.push(pb::CellBlock {
-                                kind: Some(pb::cell_block::Kind::Table(cell_table(&child, source))),
-                            });
-                        }
-                        "ul" => {
-                            self.flush(source);
-                            self.list(&child, false, 1, source);
-                        }
-                        "ol" => {
-                            self.flush(source);
-                            self.list(&child, true, 1, source);
-                        }
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                            self.flush(source);
-                            let mut inline = Inline::default();
-                            cell_runs(&child, &mut inline, false);
-                            let (text, spans) = inline.take();
-                            if !text.is_empty() {
-                                let level = u32::from(name.as_bytes()[1] - b'0');
-                                let mut block = cell_text_block(
-                                    pb::BlockLabel::SectionHeader,
-                                    text,
-                                    spans,
-                                    source,
-                                );
-                                block.level = Some(level);
-                                block.anchor_id = anchor_of(&child);
-                                self.blocks.push(into_cell_text(block));
-                            }
-                        }
-                        "pre" if child.child_elements().next().is_some() => {
-                            self.flush(source);
-                            self.pre(&child, source);
-                        }
-                        "img" => {
-                            self.flush(source);
-                            if let Some(image) = image_block(&child) {
-                                self.blocks.push(cell_image_block(image, source));
-                            }
-                        }
-                        // A container is a boundary, not a block of its
-                        // own: its content joins the cell's sequence.
-                        _ if CONTAINERS.contains(&name.as_str()) => {
-                            self.flush(source);
-                            self.children(&child, source);
-                        }
-                        _ => cell_run_element(&child, &mut self.inline, false),
-                    }
-                }
-                _ => {}
+            if let Node::Text(text) = node.value() {
+                self.inline.push(text);
+            } else if let Some(child) = ElementRef::wrap(node) {
+                self.child(&child);
             }
         }
     }
 
-    /// The prose accumulated since the last block, as one paragraph block.
-    fn flush(&mut self, source: &pb::CollectorSource) {
+    fn child(&mut self, child: &ElementRef<'d>) {
+        let name = child.value().name();
+        match name {
+            _ if SKIPPED.contains(&name) => {}
+            "table" => {
+                self.flush();
+                self.blocks.push(pb::CellBlock {
+                    kind: Some(pb::cell_block::Kind::Table(cell_table(child, self.source))),
+                });
+            }
+            "ul" | "ol" => {
+                self.flush();
+                self.list(child, name == "ol", 1);
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.flush();
+                let mut inline = Inline::default();
+                cell_runs(child, &mut inline, false);
+                let (text, spans) = inline.take();
+                if !text.is_empty() {
+                    let mut block =
+                        cell_text_block(pb::BlockLabel::SectionHeader, text, spans, self.source);
+                    block.level = Some(u32::from(name.as_bytes()[1] - b'0'));
+                    block.anchor_id = anchor_of(child);
+                    self.blocks.push(into_cell_text(block));
+                }
+                self.pictures_in(child);
+            }
+            "pre" if child.child_elements().next().is_some() => {
+                self.flush();
+                self.pre(child);
+                self.pictures_in(child);
+            }
+            // A container is a boundary, not a block of its own: its
+            // content joins the cell's sequence.
+            _ if name != "figure" && CONTAINERS.contains(&name) => {
+                self.flush();
+                self.children(child);
+                self.flush();
+            }
+            _ => self.run(child),
+        }
+    }
+
+    /// An element inside prose: the run it covers, its text, and any picture
+    /// in it as a block that splits the prose where the picture stands.
+    fn run(&mut self, element: &ElementRef<'d>) {
+        let name = element.value().name();
+        if SKIPPED.contains(&name) {
+            return;
+        }
+        if name == "br" {
+            // A break before any text breaks no line.
+            if !self.inline.is_empty() {
+                self.inline.push_verbatim("\n");
+            }
+            return;
+        }
+        if name == "figure" {
+            self.figure(element);
+            return;
+        }
+        let pictures = own_pictures(element);
+        if !pictures.is_empty() {
+            self.flush();
+            self.pictures(name, pictures);
+            return;
+        }
+        if name == "svg" {
+            // No picture: whatever text it holds, and no search inside.
+            cell_run_element(element, &mut self.inline, false);
+            return;
+        }
+        let link = (name == "a").then(|| link_mark(element)).flatten();
+        let is_link = link.is_some();
+        let outer = self.href;
+        if is_link {
+            self.href = element.attr("href").map(str::trim);
+        }
+        let mark = link.or_else(|| inline_mark(element, name));
+        let is_run = mark.is_some();
+        match mark {
+            Some(mark) if is_link => self.inline.open_link_mark(mark),
+            Some(mark) => self.inline.open(mark),
+            None => self.inline.space(),
+        }
+        for node in element.children() {
+            if let Node::Text(text) = node.value() {
+                self.inline.push(text);
+            } else if let Some(child) = ElementRef::wrap(node) {
+                self.run(&child);
+            }
+        }
+        if is_link {
+            self.inline.close_link();
+        } else if is_run {
+            self.inline.close();
+        } else {
+            self.inline.space();
+        }
+        self.href = outer;
+    }
+
+    /// A `figure`, by the rule it has outside a cell: every `figcaption`
+    /// right after the first image, or last when there is no image.
+    fn figure(&mut self, figure: &ElementRef<'d>) {
+        self.flush();
+        let outer = std::mem::replace(&mut self.figcaptions, figcaptions(figure));
+        for node in figure.children() {
+            if let Node::Text(text) = node.value() {
+                self.inline.push(text);
+            } else if let Some(child) = ElementRef::wrap(node)
+                && child.value().name() != "figcaption"
+            {
+                self.child(&child);
+            }
+        }
+        self.flush();
+        for caption in std::mem::replace(&mut self.figcaptions, outer) {
+            self.caption(&caption);
+        }
+    }
+
+    /// One `figcaption` as a caption block.
+    fn caption(&mut self, element: &ElementRef<'d>) {
+        let mut inline = Inline::default();
+        cell_runs(element, &mut inline, false);
+        let hyperlink = inline.hyperlink().or_else(|| first_href(element));
+        let (text, spans) = inline.take();
+        let mut block = cell_text_block(pb::BlockLabel::Caption, text, spans, self.source);
+        block.hyperlink = hyperlink;
+        block.anchor_id = anchor_of(element);
+        self.blocks.push(into_cell_text(block));
+        self.pictures_in(element);
+    }
+
+    /// The pictures inside an element whose text is a block of its own,
+    /// right after that block.
+    fn pictures_in(&mut self, element: &ElementRef<'d>) {
+        for child in element.child_elements() {
+            let name = child.value().name();
+            if SKIPPED.contains(&name) {
+                continue;
+            }
+            let outer = self.href;
+            if name == "a" && link_mark(&child).is_some() {
+                self.href = child.attr("href").map(str::trim);
+            }
+            let pictures = own_pictures(&child);
+            if !pictures.is_empty() {
+                self.pictures(name, pictures);
+            } else if name != "svg" {
+                self.pictures_in(&child);
+            }
+            self.href = outer;
+        }
+    }
+
+    /// The pictures one element places, the first with the captions waiting
+    /// for it, an `<img>` else with its alternative text.
+    fn pictures(&mut self, name: &str, pictures: Vec<Image>) {
+        for mut image in pictures {
+            image.hyperlink = image.hyperlink.or_else(|| self.href.map(str::to_owned));
+            let alt = (name == "img").then(|| alt_caption(&image)).flatten();
+            self.blocks.push(cell_image_block(image, self.source));
+            let captions = std::mem::take(&mut self.figcaptions);
+            if captions.is_empty()
+                && let Some(alt) = alt
+            {
+                let mut block = cell_text_block(alt.label, alt.text, alt.spans, self.source);
+                block.hyperlink = alt.hyperlink;
+                self.blocks.push(into_cell_text(block));
+            }
+            for caption in captions {
+                self.caption(&caption);
+            }
+        }
+    }
+
+    /// The prose since the last block: the text of the list item it opens,
+    /// else one paragraph. Runs still open go on after it.
+    fn flush(&mut self) {
         if self.inline.is_empty() {
             return;
         }
-        let (text, spans) = self.inline.take();
-        if text.is_empty() {
-            return;
-        }
-        self.blocks.push(into_cell_text(cell_text_block(
-            pb::BlockLabel::Paragraph,
-            text,
-            spans,
-            source,
-        )));
+        let (text, spans) = self.inline.cut();
+        let block = match self.item.take() {
+            Some(item) => pb::TextBlock {
+                text,
+                spans,
+                ..item
+            },
+            None => cell_text_block(pb::BlockLabel::Paragraph, text, spans, self.source),
+        };
+        self.blocks.push(into_cell_text(block));
     }
 
     /// A list inside a rich cell: one list-item block per `li`, a nested
     /// list following the item it belongs to.
-    fn list(
-        &mut self,
-        list: &ElementRef<'_>,
-        ordered: bool,
-        depth: u32,
-        source: &pb::CollectorSource,
-    ) {
+    fn list(&mut self, list: &ElementRef<'d>, ordered: bool, depth: u32) {
         // As on the document level: a marker exists only when the source
         // numbered the list itself.
         let start: Option<u64> = list
@@ -223,79 +359,67 @@ impl CellBlocks {
                     if let Some(n) = counter.as_mut() {
                         *n += 1;
                     }
-                    self.list_item(&child, ordered, depth, marker, source);
+                    self.list_item(&child, ordered, depth, marker);
                 }
-                "ul" => self.list(&child, false, depth + 1, source),
-                "ol" => self.list(&child, true, depth + 1, source),
+                "ul" => self.list(&child, false, depth + 1),
+                "ol" => self.list(&child, true, depth + 1),
                 // A wrapper around items is transparent.
-                "div" => self.list(&child, ordered, depth, source),
+                "div" => self.list(&child, ordered, depth),
                 // Anything else keeps its text, as a paragraph between
                 // the items around it.
                 _ => {
-                    let mut inline = Inline::default();
-                    cell_run_element(&child, &mut inline, false);
-                    let (text, spans) = inline.take();
-                    if !text.is_empty() {
-                        self.blocks.push(into_cell_text(cell_text_block(
-                            pb::BlockLabel::Paragraph,
-                            text,
-                            spans,
-                            source,
-                        )));
-                    }
+                    self.run(&child);
+                    self.flush();
                 }
             }
         }
     }
 
-    /// One `li`: its inline content is the item's text, nested lists
-    /// follow as deeper items.
+    /// One `li`: the prose before its first picture or nested list is the
+    /// item's text, and prose after one a further paragraph, as outside a
+    /// cell.
     fn list_item(
         &mut self,
-        li: &ElementRef<'_>,
+        li: &ElementRef<'d>,
         ordered: bool,
         depth: u32,
         marker: Option<String>,
-        source: &pb::CollectorSource,
     ) {
-        let mut inline = Inline::default();
-        let mut nested = Vec::new();
+        let item = pb::TextBlock {
+            enumerated: ordered,
+            marker,
+            list_depth: Some(depth),
+            anchor_id: anchor_of(li),
+            ..cell_text_block(
+                pb::BlockLabel::ListItem,
+                String::new(),
+                Vec::new(),
+                self.source,
+            )
+        };
+        let outer = self.item.replace(item);
         for node in li.children() {
-            match node.value() {
-                Node::Text(text) => inline.push(text),
-                Node::Element(_) => {
-                    let child = ElementRef::wrap(node).expect("an element node wraps");
-                    match child.value().name() {
-                        "ul" | "ol" => nested.push(child),
-                        _ => cell_run_element(&child, &mut inline, false),
+            if let Node::Text(text) = node.value() {
+                self.inline.push(text);
+            } else if let Some(child) = ElementRef::wrap(node) {
+                match child.value().name() {
+                    name @ ("ul" | "ol") => {
+                        self.flush();
+                        self.list(&child, name == "ol", depth + 1);
                     }
+                    _ => self.run(&child),
                 }
-                _ => {}
             }
         }
-        let (text, spans) = inline.take();
-        if !text.is_empty() {
-            let mut block = cell_text_block(pb::BlockLabel::ListItem, text, spans, source);
-            block.enumerated = ordered;
-            block.marker = marker;
-            block.list_depth = Some(depth);
-            block.anchor_id = anchor_of(li);
-            self.blocks.push(into_cell_text(block));
-        }
-        for child in nested {
-            match child.value().name() {
-                "ul" => self.list(&child, false, depth + 1, source),
-                "ol" => self.list(&child, true, depth + 1, source),
-                _ => {}
-            }
-        }
+        self.flush();
+        self.item = outer;
     }
 
     /// A `pre` with inline structure: the text verbatim as a code block,
     /// every run code-styled, and the inner elements' own runs kept — the
     /// link inside stays a link rather than the whole becoming a bare
     /// backticked fragment.
-    fn pre(&mut self, pre: &ElementRef<'_>, source: &pb::CollectorSource) {
+    fn pre(&mut self, pre: &ElementRef<'d>) {
         let mut inline = Inline::default();
         inline.open(Mark::style(pb::SpanStyle::Code));
         cell_runs(pre, &mut inline, true);
@@ -304,7 +428,7 @@ impl CellBlocks {
         if text.trim().is_empty() {
             return;
         }
-        let mut block = cell_text_block(pb::BlockLabel::Code, text, spans, source);
+        let mut block = cell_text_block(pb::BlockLabel::Code, text, spans, self.source);
         block.language = language_class(pre)
             .or_else(|| child_element(pre, "code").and_then(|code| language_class(&code)));
         block.anchor_id = anchor_of(pre);

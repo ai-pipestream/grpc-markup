@@ -257,6 +257,49 @@ fn a_big_cell_spanning_many_positions_is_not_copied_into_the_grid() {
 }
 
 #[test]
+fn hidden_tables_and_drawings_in_each_other_stay_linear() {
+    let tables = r#"<table style="visibility:hidden"><tr><td>"#.repeat(80);
+    let shown = r#"<b style="visibility:visible">v</b>"#.repeat(20_000);
+    let drawings = "<svg width=99 height=99>".repeat(4_000);
+    for document in [
+        format!("{tables}{shown}"),
+        format!("<div hidden>{drawings}"),
+        format!("<table><tr><td>{drawings}<path d='M0 0'/>"),
+    ] {
+        let outcome = hostile(Format::Html, document);
+        outcome.status();
+        outcome.within(BOUND);
+    }
+}
+
+#[test]
+fn pictures_inside_deep_runs_of_a_cell_do_not_multiply_the_runs() {
+    let document = format!(
+        "<table><tr><td>{}{}",
+        "<i>".repeat(200),
+        "a<img src=x>".repeat(2_000)
+    );
+    let outcome = hostile(Format::Html, document);
+    outcome.status();
+    outcome.within(BOUND);
+    let runs: usize = outcome
+        .events
+        .iter()
+        .filter_map(|event| match event.event.as_ref() {
+            Some(pb::parse_markup_response::Event::TableRow(row)) => Some(&row.cells),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|cell| &cell.blocks)
+        .map(|block| match block.kind.as_ref() {
+            Some(pb::cell_block::Kind::Text(text)) => text.spans.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(runs < 40_000, "{runs} runs for 2,000 words");
+}
+
+#[test]
 fn many_spanning_cells_stay_linear() {
     // A few thousand cells each claiming the whole table below them used
     // to be area work; now each later row sweeps a bounded span list.

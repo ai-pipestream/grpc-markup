@@ -26,6 +26,11 @@
 
 use crate::proto::v1 as pb;
 
+/// How many nested runs go on after an [`Inline::cut`]. Each cut repeats
+/// every open run, so without a bound a deep nest cut many times would cost
+/// its depth times the cuts. Real prose nests a handful.
+const MAX_RESUMED_RUNS: usize = 16;
+
 /// What one open run carries, before its offsets are known.
 #[derive(Debug, Clone)]
 pub struct Mark {
@@ -355,6 +360,30 @@ impl Inline {
         (buf, spans)
     }
 
+    /// [`take`](Self::take) in the middle of the source's runs: a run that is
+    /// still open covers the text so far, and goes on over the text after it.
+    /// Of more than [`MAX_RESUMED_RUNS`] open runs the inner ones end here.
+    pub fn cut(&mut self) -> (String, Vec<pb::InlineSpan>) {
+        let mut open = std::mem::take(&mut self.open);
+        for (mark, start) in open.iter_mut().rev() {
+            if let Some(start) = start.take()
+                && !mark.is_silent()
+            {
+                self.spans
+                    .push(Self::finished(start, self.chars, mark.clone()));
+                // The anchor is where the run begins.
+                mark.anchor_id = None;
+            }
+        }
+        // The source still closes every one of them, so they stay stacked.
+        for (mark, _) in open.iter_mut().skip(MAX_RESUMED_RUNS) {
+            *mark = Mark::default();
+        }
+        let taken = self.take();
+        self.open = open;
+        taken
+    }
+
     /// Take the buffer and its runs verbatim, keeping whitespace-only text.
     ///
     /// WebVTT cue text preserves leading, trailing, and standalone whitespace
@@ -462,6 +491,41 @@ mod tests {
         let (text, spans) = inline.take();
         assert_eq!(text, "a b");
         assert_eq!(range(&spans[0]), (2, 3), "the collapsed space is not bold");
+    }
+
+    #[test]
+    fn a_run_open_across_a_cut_covers_both_sides_and_anchors_once() {
+        let mut inline = Inline::default();
+        inline.push("a ");
+        inline.open(Mark {
+            anchor_id: Some("x".to_owned()),
+            ..Mark::style(pb::SpanStyle::Bold)
+        });
+        inline.push("b ");
+        let (text, spans) = inline.cut();
+        assert_eq!((text.as_str(), range(&spans[0])), ("a b", (2, 3)));
+        assert_eq!(spans[0].anchor_id.as_deref(), Some("x"));
+        inline.push(" c");
+        inline.close();
+        inline.push(" d");
+        let (text, spans) = inline.take();
+        assert_eq!((text.as_str(), range(&spans[0])), ("c d", (0, 1)));
+        assert_eq!(spans[0].anchor_id, None);
+    }
+
+    #[test]
+    fn a_cut_resumes_a_bounded_number_of_open_runs() {
+        let mut inline = Inline::default();
+        for _ in 0..MAX_RESUMED_RUNS + 5 {
+            inline.open(Mark::style(pb::SpanStyle::Bold));
+        }
+        inline.push("a");
+        assert_eq!(inline.cut().1.len(), MAX_RESUMED_RUNS + 5);
+        inline.push("b");
+        for _ in 0..MAX_RESUMED_RUNS + 5 {
+            inline.close();
+        }
+        assert_eq!(inline.take().1.len(), MAX_RESUMED_RUNS);
     }
 
     #[test]

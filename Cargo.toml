@@ -31,6 +31,12 @@ scraper = { version = "0.29", default-features = false, features = ["errors"] }
 # document in slices so a parse past its deadline stops between them. The
 # version is the one scraper itself resolves.
 html5ever = "0.40"
+# The tree under scraper's DOM, for the node types of the walk that finds
+# hidden elements. The version is the one scraper itself resolves.
+ego-tree = "0.11"
+# CSS tokens of an inline `style`, to tell a hidden element from a shown
+# one. The version is the one scraper itself resolves.
+cssparser = "0.38"
 # BoxNote and Docling JSON are JSON formats.
 serde_json = "1"
 tokio = { version = "1.54.1", features = ["full"] }

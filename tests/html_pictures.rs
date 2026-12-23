@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pictures of the HTML fold and the captions that belong to them.
+
+mod common;
+
+use common::{blocks_labelled, client, document, options, parse_ok, spanned, table_rows, texts};
+use grpc_markup::document::v1 as doc;
+use grpc_markup::document_fold::integrity_errors;
+use grpc_markup::proto::v1 as pb;
+
+/// Options that also ask for the Document.
+fn with_document() -> pb::ParseOptions {
+    pb::ParseOptions {
+        emit_document: true,
+        ..options(pb::MarkupFormat::Html)
+    }
+}
+
+/// The caption texts of each picture, through the refs.
+fn picture_captions(document: &doc::Document) -> Vec<Vec<&str>> {
+    document
+        .pictures
+        .iter()
+        .map(|picture| {
+            picture
+                .captions
+                .iter()
+                .map(|caption| {
+                    let index: usize = caption
+                        .r#ref
+                        .strip_prefix("#/texts/")
+                        .and_then(|index| index.parse().ok())
+                        .expect("a caption is a text item");
+                    match document.texts[index].item.as_ref() {
+                        Some(doc::base_text_item::Item::Text(text)) => {
+                            text.base.as_ref().unwrap().text.as_str()
+                        }
+                        other => panic!("not a caption: {other:?}"),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_alternative_text_captions_an_image_without_a_figcaption() {
+    let client = client().await;
+    let html = r#"<body><p>before</p><img src="a.png" alt="A  plain
+image"><a href="https://example.com"><img src="b.png" alt="A linked image"></a>
+<img src="c.png"><img src="d.png" alt=""></body>"#;
+    let events = parse_ok(&client, html, with_document()).await;
+    let document = document(&events).expect("the fold was requested");
+    assert_eq!(integrity_errors(document), Vec::<String>::new());
+    assert_eq!(
+        picture_captions(document),
+        [
+            vec!["A plain image"],
+            vec!["A linked image"],
+            vec![],
+            vec![]
+        ]
+    );
+    let captions = blocks_labelled(&events, pb::BlockLabel::Caption);
+    assert_eq!(
+        captions[1].hyperlink.as_deref(),
+        Some("https://example.com")
+    );
+    assert_eq!(
+        document.pictures[0]
+            .meta
+            .as_ref()
+            .unwrap()
+            .alt_text
+            .as_deref(),
+        Some("A  plain\nimage"),
+        "the alternative text itself stays as written"
+    );
+}
+
+#[tokio::test]
+async fn the_first_image_of_a_figure_takes_its_figcaption() {
+    let client = client().await;
+    let html = r#"<body><figure><figcaption>Above</figcaption>
+<div><a href="/big"><img src="a.png" alt="alt a"></a></div><img src="b.png" alt="alt b">loose</figure>
+<figure><figcaption> </figcaption><img src="c.png" alt="alt c"></figure>
+<figure><p>no image</p><figcaption>Alone</figcaption></figure></body>"#;
+    let events = parse_ok(&client, html, with_document()).await;
+    let document = document(&events).expect("the fold was requested");
+    assert_eq!(
+        picture_captions(document),
+        [vec!["Above"], vec!["alt b"], vec!["alt c"]]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["loose", "no image"],
+        "text directly in a figure is kept"
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Caption)),
+        ["Above", "alt b", "alt c", "Alone"]
+    );
+}
+
+#[tokio::test]
+async fn an_image_in_a_cell_is_a_captioned_picture_of_that_cell() {
+    let client = client().await;
+    let html = r#"<table><tr><td>plain</td><td><p>see <a href="/duck"><img src="duck.png" alt="A duck"></a></p></td></tr>
+<tr><td><ul><li>item <img src="i.png"></li></ul></td><td><img src="n.png"></td></tr></table>"#;
+    let events = parse_ok(&client, html, with_document()).await;
+    let document = document(&events).expect("the fold was requested");
+    assert_eq!(integrity_errors(document), Vec::<String>::new());
+    assert_eq!(
+        document
+            .pictures
+            .iter()
+            .map(|picture| picture.image.as_ref().unwrap().uri.as_str())
+            .collect::<Vec<_>>(),
+        ["duck.png", "i.png", "n.png"]
+    );
+    assert_eq!(picture_captions(document), [vec!["A duck"], vec![], vec![]]);
+    assert_eq!(document.pictures[0].hyperlink.as_deref(), Some("/duck"));
+    let cells = &document.tables[0].data.as_ref().unwrap().table_cells;
+    assert_eq!(cells[1].text, "see", "the caption is not cell text");
+    assert!(cells[0].r#ref.is_none() && cells[1].r#ref.is_some());
+}
+
+/// The blocks of the first cell, as `kind text`.
+async fn cell_blocks(html: &str) -> Vec<String> {
+    let client = client().await;
+    let events = parse_ok(&client, html, options(pb::MarkupFormat::Html)).await;
+    let cell = &table_rows(&events)[0].cells[0];
+    cell.blocks
+        .iter()
+        .map(|block| match block.kind.as_ref().expect("a kind") {
+            pb::cell_block::Kind::Text(text) => {
+                format!("{} {}", text.label().as_str_name(), text.text)
+                    .replace("BLOCK_LABEL_", "")
+                    .to_lowercase()
+            }
+            pb::cell_block::Kind::Image(image) => format!("image {}", image.src),
+            pb::cell_block::Kind::Table(_) => "table".to_owned(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_picture_in_a_cell_splits_the_prose_around_it() {
+    assert_eq!(
+        cell_blocks(
+            r#"<table><tr><td><p>before <img src="x.png" alt="X"> after</p></td></tr></table>"#
+        )
+        .await,
+        [
+            "paragraph before",
+            "image x.png",
+            "caption x",
+            "paragraph after"
+        ]
+    );
+    assert_eq!(
+        cell_blocks(
+            r#"<table><tr><td><ul><li>one <img src="x.png"> two<ul><li>in</li></ul>three</li>
+               <li><img src="y.png">four</li></ul></td></tr></table>"#
+        )
+        .await,
+        [
+            "list_item one",
+            "image x.png",
+            "paragraph two",
+            "list_item in",
+            "paragraph three",
+            "image y.png",
+            "list_item four",
+        ]
+    );
+    assert_eq!(
+        cell_blocks(
+            r#"<table><tr><td><h3>head <img src="x.png"></h3><pre>a<b>b</b><img src="y.png"></pre>
+               <ul><p>loose <img src="z.png"></p></ul></td></tr></table>"#
+        )
+        .await,
+        [
+            "section_header head",
+            "image x.png",
+            "code ab",
+            "image y.png",
+            "paragraph loose",
+            "image z.png",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_run_around_a_picture_in_a_cell_covers_the_text_on_both_sides() {
+    let client = client().await;
+    let html =
+        r#"<table><tr><td><a href="/to">see <img src="x.png"> this</a> now</td></tr></table>"#;
+    let events = parse_ok(&client, html, options(pb::MarkupFormat::Html)).await;
+    let blocks = &table_rows(&events)[0].cells[0].blocks;
+    let linked: Vec<(&str, String)> = blocks
+        .iter()
+        .filter_map(|block| match block.kind.as_ref() {
+            Some(pb::cell_block::Kind::Text(text)) => Some(text),
+            _ => None,
+        })
+        .map(|text| {
+            assert_eq!(text.spans[0].hyperlink.as_deref(), Some("/to"));
+            (text.text.as_str(), spanned(&text.text, &text.spans[0]))
+        })
+        .collect();
+    assert_eq!(
+        linked,
+        [("see", "see".to_owned()), ("this now", "this".to_owned())]
+    );
+    assert!(matches!(
+        blocks[1].kind.as_ref(),
+        Some(pb::cell_block::Kind::Image(image)) if image.hyperlink.as_deref() == Some("/to")
+    ));
+}
+
+#[tokio::test]
+async fn a_figure_in_a_cell_follows_the_rule_of_a_figure_outside() {
+    let figure = r#"<figure><figcaption>F</figcaption><img src="a.png" alt="A"><p>mid</p>
+<img src="b.png" alt="B"></figure>"#;
+    let expected = [
+        "image a.png",
+        "caption f",
+        "paragraph mid",
+        "image b.png",
+        "caption b",
+    ];
+    for wrap in [["", ""], ["<div>", "</div>"], ["<a href='/x'>", "</a>"]] {
+        let html = format!(
+            "<table><tr><td>{}{figure}{}</td></tr></table>",
+            wrap[0], wrap[1]
+        );
+        assert_eq!(cell_blocks(&html).await, expected, "{html}");
+    }
+}
+
+#[tokio::test]
+async fn every_figcaption_keeps_its_text() {
+    let figure = r#"<figure><figcaption>first</figcaption><img src="a.png">
+<figcaption>second</figcaption></figure>"#;
+    let client = client().await;
+    let events = parse_ok(&client, figure, with_document()).await;
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Caption)),
+        ["first", "second"]
+    );
+    let document = document(&events).expect("the fold was requested");
+    assert_eq!(picture_captions(document), [["first"]]);
+    assert_eq!(
+        cell_blocks(&format!("<table><tr><td>{figure}</td></tr></table>")).await,
+        ["image a.png", "caption first", "caption second"]
+    );
+}

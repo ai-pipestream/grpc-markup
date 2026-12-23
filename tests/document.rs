@@ -1259,12 +1259,12 @@ fn caption_texts(document: &doc::Document, picture: &doc::PictureItem) -> Vec<St
 }
 
 #[tokio::test]
-async fn a_figcaption_binds_to_the_picture_beside_it_on_either_side() {
+async fn a_figcaption_binds_to_the_first_picture_of_its_figure() {
     let client = client().await;
     let html = r#"<body>
 <figure><img src="a.png" alt="a"><figcaption>After the image.</figcaption></figure>
 <figure><figcaption>Before the image.</figcaption><img src="b.png" alt="b"></figure>
-<figure><img src="c.png" alt="c"><p>Prose in between.</p><figcaption>Not adjacent.</figcaption></figure>
+<figure><img src="c.png" alt="c"><p>Prose in between.</p><figcaption>Below the prose.</figcaption></figure>
 </body>"#;
     let events = parse_ok(&client, html, with_document(pb::MarkupFormat::Html)).await;
     let folded = document(&events).expect("the fold was requested");
@@ -1278,20 +1278,11 @@ async fn a_figcaption_binds_to_the_picture_beside_it_on_either_side() {
         caption_texts(folded, &folded.pictures[1]),
         ["Before the image."]
     );
-    assert!(
-        folded.pictures[2].captions.is_empty(),
-        "a block in between breaks the adjacency"
+    assert_eq!(
+        caption_texts(folded, &folded.pictures[2]),
+        ["Below the prose."],
+        "a figcaption captions the whole figure, whatever else the figure holds"
     );
-    let stray = folded
-        .texts
-        .iter()
-        .filter_map(|item| match item.item.as_ref() {
-            Some(doc::base_text_item::Item::Text(text)) => text.base.as_ref(),
-            _ => None,
-        })
-        .find(|base| base.text == "Not adjacent.")
-        .expect("the unbound caption is still an item");
-    assert_eq!(stray.label, doc::DocItemLabel::Caption as i32);
 }
 
 #[tokio::test]
