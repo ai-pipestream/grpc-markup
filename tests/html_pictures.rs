@@ -451,3 +451,29 @@ async fn only_a_block_parts_the_words_of_a_caption() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_picture_a_dropped_object_falls_back_to_is_no_picture() {
+    let client = client().await;
+    let film = r#"<object data="v.swf">old <img src="f.png" alt="F"><svg width="99" height="99"><path d="M0"/></svg></object>"#;
+    for body in [
+        format!("<figure><img src=a.png><figcaption>A {film} B</figcaption></figure>"),
+        format!("<p>A <img src=a.png> {film} B</p>"),
+        format!("<h2>A <img src=a.png> {film} B</h2>"),
+    ] {
+        for html in [
+            body.clone(),
+            format!("<table><tr><td>{body}</td></tr></table>"),
+        ] {
+            let events = parse_ok(&client, &html, with_document()).await;
+            let document = document(&events).expect("the fold was requested");
+            let sources: Vec<&str> = document
+                .pictures
+                .iter()
+                .filter_map(|picture| picture.image.as_ref())
+                .map(|image| image.uri.as_str())
+                .collect();
+            assert_eq!(sources, ["a.png"], "{html}");
+        }
+    }
+}

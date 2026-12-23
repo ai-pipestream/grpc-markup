@@ -237,7 +237,7 @@ impl<'d> CellBlocks<'_, 'd> {
             self.pictures(name, pictures);
             return;
         }
-        if name == "svg" {
+        if EMBEDDED.contains(&name) {
             // No picture: whatever text it holds, and no search inside.
             cell_run_element(element, &mut self.inline, Text::Prose);
             return;
@@ -319,7 +319,7 @@ impl<'d> CellBlocks<'_, 'd> {
             let pictures = own_pictures(&child);
             if !pictures.is_empty() {
                 self.pictures(name, pictures);
-            } else if name != "svg" {
+            } else if !EMBEDDED.contains(&name) {
                 self.pictures_in(&child);
             }
             if let Some(outer) = outer {
