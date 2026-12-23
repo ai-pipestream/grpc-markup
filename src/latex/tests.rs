@@ -234,6 +234,17 @@ fn citations_and_refs_keep_their_keys_and_their_kind() {
         pb::ReferenceKind::EquationRef as i32
     );
 
+    let (text, spans) = runs("page \\pageref{sec:m} and \\cref{sec:m}");
+    assert_eq!(text, "page sec:m and sec:m");
+    assert_eq!(spans[0].reference.as_deref(), Some("sec:m"));
+    assert_eq!(spans[0].reference_kind, pb::ReferenceKind::CrossRef as i32);
+    assert_eq!(spans[1].reference_kind, pb::ReferenceKind::CrossRef as i32);
+
+    let (text, spans) = runs("\\citealt{knuth84} \\citealp{knuth84}");
+    assert_eq!(text, "knuth84 knuth84");
+    assert_eq!(spans[0].reference_kind, pb::ReferenceKind::Citation as i32);
+    assert_eq!(spans[1].reference_kind, pb::ReferenceKind::Citation as i32);
+
     // One macro, two works.
     let (text, spans) = runs("\\cite{a,b}");
     assert_eq!(text, "a, b");
@@ -310,6 +321,9 @@ fn comments_strip_but_escaped_percent_survives() {
 fn spacing_macros_take_their_arguments_with_them() {
     assert_eq!(flat("a\\vspace{-1mm} b"), "a b");
     assert_eq!(flat("\\usepackage[utf8]{inputenc}x"), "x");
+    assert_eq!(flat("one\\hspace{1em}two"), "one two");
+    assert_eq!(flat("one\\linebreak two"), "one two");
+    assert_eq!(flat("one\\par two"), "one two");
 }
 
 #[test]

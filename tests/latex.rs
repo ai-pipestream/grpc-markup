@@ -365,6 +365,13 @@ async fn theorems_and_bibliographies_map_as_docling_maps_them() {
         .find(|p| p.role == "theorem")
         .expect("the theorem lead-in");
     assert_eq!(lead.text, "Theorem.");
+    assert!(
+        lead.spans
+            .iter()
+            .any(|span| styles(span).contains(&pb::SpanStyle::Bold)),
+        "the theorem lead-in is bold, not Markdown markers: {:?}",
+        lead.spans
+    );
     let headers = blocks_labelled(&events, pb::BlockLabel::SectionHeader);
     assert!(headers.iter().any(|h| h.text == "References"));
     let items = blocks_labelled(&events, pb::BlockLabel::ListItem);
@@ -841,4 +848,650 @@ A & B \\
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].cells[0].text, "100%");
     assert_eq!(rows[1].cells[1].text, "& ok");
+}
+
+fn with_document() -> pb::ParseOptions {
+    pb::ParseOptions {
+        format: pb::MarkupFormat::Latex as i32,
+        emit_document: true,
+        ..pb::ParseOptions::default()
+    }
+}
+
+fn assert_fold_ok(events: &[pb::ParseMarkupResponse]) {
+    let folded = document(events).expect("the fold was requested");
+    assert!(
+        integrity_errors(folded).is_empty(),
+        "{:?}",
+        integrity_errors(folded)
+    );
+}
+
+#[tokio::test]
+async fn theorem_and_proof_headings_use_formatting_5754() {
+    let latex = r"\begin{document}
+\begin{theorem}
+Every even integer greater than 2 is the sum of two primes.
+\end{theorem}
+\begin{theorem}[Goldbach]
+The same claim, named.
+\end{theorem}
+\begin{proof}
+Left as an exercise.
+\end{proof}
+\begin{proof}[Sketch]
+A shorter argument.
+\end{proof}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let paragraphs = blocks_labelled(&events, pb::BlockLabel::Paragraph);
+    let theorem = paragraphs
+        .iter()
+        .find(|p| p.role == "theorem" && p.text == "Theorem.")
+        .expect("the plain theorem lead-in");
+    assert!(
+        theorem
+            .spans
+            .iter()
+            .any(|span| styles(span).contains(&pb::SpanStyle::Bold)
+                && spanned(&theorem.text, span) == "Theorem."),
+        "{:?}",
+        theorem.spans
+    );
+    let named = paragraphs
+        .iter()
+        .find(|p| p.role == "theorem" && p.text.contains("Goldbach"))
+        .expect("the named theorem lead-in");
+    assert_eq!(named.text, "Theorem (Goldbach).");
+    assert!(
+        named
+            .spans
+            .iter()
+            .any(|span| styles(span).contains(&pb::SpanStyle::Bold)),
+        "{:?}",
+        named.spans
+    );
+    let proof = paragraphs
+        .iter()
+        .find(|p| p.role == "proof" && p.text == "Proof.")
+        .expect("the proof lead-in");
+    assert!(
+        proof
+            .spans
+            .iter()
+            .any(|span| styles(span).contains(&pb::SpanStyle::Italic)
+                && spanned(&proof.text, span) == "Proof."),
+        "{:?}",
+        proof.spans
+    );
+    let sketch = paragraphs
+        .iter()
+        .find(|p| p.role == "proof" && p.text == "Sketch.")
+        .expect("the proof note");
+    assert!(
+        sketch
+            .spans
+            .iter()
+            .any(|span| styles(span).contains(&pb::SpanStyle::Italic)),
+        "{:?}",
+        sketch.spans
+    );
+    for block in &paragraphs {
+        assert!(!block.text.contains("**"), "{}", block.text);
+        assert!(!block.text.contains("*Proof.*"), "{}", block.text);
+    }
+}
+
+#[tokio::test]
+async fn reference_macros_keep_keys_and_kind_5758() {
+    let latex = r"\begin{document}
+See \ref{sec:m}, \pageref{sec:m}, \cref{sec:m}, \Cref{sec:m}, \autoref{sec:m} and \vref{sec:m}.
+
+As \cite{knuth84}, \citealt{knuth84}, \citealp{knuth84}, \citeauthor{knuth84} and \citeyear{knuth84} show.
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let paragraphs = blocks_labelled(&events, pb::BlockLabel::Paragraph);
+    let referring = paragraphs
+        .iter()
+        .find(|block| block.text.starts_with("See "))
+        .expect("the referring paragraph");
+    let cross: Vec<&str> = referring
+        .spans
+        .iter()
+        .filter(|span| span.reference_kind == pb::ReferenceKind::CrossRef as i32)
+        .map(|span| span.reference.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        cross,
+        ["sec:m", "sec:m", "sec:m", "sec:m", "sec:m", "sec:m"],
+        "{:?}",
+        referring.spans
+    );
+    assert!(
+        !referring.text.contains("pageref") && !referring.text.contains("cref"),
+        "{}",
+        referring.text
+    );
+
+    let citing = paragraphs
+        .iter()
+        .find(|block| block.text.starts_with("As "))
+        .expect("the citing paragraph");
+    let cites: Vec<&str> = citing
+        .spans
+        .iter()
+        .filter(|span| span.reference_kind == pb::ReferenceKind::Citation as i32)
+        .map(|span| span.reference.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        cites,
+        ["knuth84", "knuth84", "knuth84", "knuth84", "knuth84"],
+        "{:?}",
+        citing.spans
+    );
+}
+
+#[tokio::test]
+async fn spacing_macros_keep_adjacent_words_apart_5774() {
+    let latex = r"\begin{document}
+one\hspace{1em}two
+
+three\hspace*{1em}four
+
+five\linebreak six
+
+seven\pagebreak eight
+
+nine\par ten
+
+eleven\smallskip twelve
+
+thirteen\medskip fourteen
+
+fifteen\bigskip sixteen
+
+seventeen\clearpage eighteen
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let joined = texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)).join(" ");
+    for pair in [
+        "one two",
+        "three four",
+        "five six",
+        "seven eight",
+        "nine ten",
+        "eleven twelve",
+        "thirteen fourteen",
+        "fifteen sixteen",
+        "seventeen eighteen",
+    ] {
+        assert!(joined.contains(pair), "missing {pair:?} in {joined:?}");
+    }
+    for jammed in [
+        "onetwo",
+        "threefour",
+        "fivesix",
+        "seveneight",
+        "nineten",
+        "eleventwelve",
+        "thirteenfourteen",
+        "fifteensixteen",
+        "seventeeneighteen",
+    ] {
+        assert!(!joined.contains(jammed), "jammed {jammed:?} in {joined:?}");
+    }
+    assert!(!joined.contains("1em"), "hspace argument leaked: {joined}");
+}
+
+#[tokio::test]
+async fn table_color_arguments_stay_out_of_cell_text_6069() {
+    let latex = r"\documentclass{article}
+\begin{document}
+\begin{tabular}{lc}
+Model & Top-1 \\
+Ours & \cellcolor{green!25}79.3 \\
+Ours & \cellcolor[HTML]{EFEFEF}\textbf{79.3} \\
+\rowcolor{gray!20} Ours & 79.3 \\
+\rowcolor[gray]{0.9}[2pt][2pt] Ours & 79.3 \\
+\arrayrulecolor{gray}\midrule\arrayrulecolor[gray]{0} Ours & 79.3 \\
+\doublerulesepcolor{gray} Ours & 79.3 \\
+Ours & \cellcolor{green!25}[12.3, 15.1] \\
+\end{tabular}
+Before \rowcolors[\hline]{2}{gray!10}{white} after.
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let rows = table_rows(&events);
+    let cells: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            vec!["Model", "Top-1"],
+            vec!["Ours", "79.3"],
+            vec!["Ours", "79.3"],
+            vec!["Ours", "79.3"],
+            vec!["Ours", "79.3"],
+            vec!["Ours", "79.3"],
+            vec!["Ours", "79.3"],
+            vec!["Ours", "[12.3, 15.1]"],
+        ],
+        "{cells:?}"
+    );
+    for row in &cells {
+        for cell in row {
+            assert!(!cell.contains("green"), "{cell}");
+            assert!(!cell.contains("EFEFEF"), "{cell}");
+            assert!(!cell.contains("gray"), "{cell}");
+            assert!(!cell.contains("HTML"), "{cell}");
+        }
+    }
+    let paragraphs = texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph));
+    assert!(
+        paragraphs.iter().any(|text| text == "Before after."),
+        "{paragraphs:?}"
+    );
+}
+
+#[tokio::test]
+async fn tabular_star_width_is_not_the_column_spec_6071() {
+    let client = client().await;
+    for latex in [
+        r"\begin{document}\begin{tabular}[t]{lc}Model & Top-1\end{tabular}\end{document}",
+        r"\begin{document}\begin{tabular*}{\textwidth}[t]{lc}Model & Top-1\end{tabular*}\end{document}",
+        r"\begin{document}\begin{tabular*}{0.8\textwidth}{lc}Model & Top-1\end{tabular*}\end{document}",
+        r"\begin{document}\begin{tabular}{lc}\begin{tabular}[c]{@{}c@{}}Model\end{tabular} & Top-1\end{tabular}\end{document}",
+    ] {
+        let events = parse_ok(&client, latex, with_document()).await;
+        assert_fold_ok(&events);
+        let start = table_starts(&events)[0];
+        assert_eq!(
+            start
+                .columns
+                .iter()
+                .map(|column| column.align)
+                .collect::<Vec<_>>(),
+            vec![pb::Alignment::Left as i32, pb::Alignment::Center as i32],
+            "{latex}"
+        );
+        let rows = table_rows(&events);
+        assert_eq!(rows[0].cells[0].text, "Model", "{latex}");
+        assert_eq!(rows[0].cells[1].text, "Top-1", "{latex}");
+        assert!(
+            !rows[0].cells[0].text.contains("textwidth"),
+            "width leaked into the cell: {}",
+            rows[0].cells[0].text
+        );
+    }
+}
+
+#[tokio::test]
+async fn enumerate_markers_follow_start_resume_and_setcounter_6074() {
+    let client = client().await;
+
+    let start = parse_ok(
+        &client,
+        r"\begin{document}
+\begin{enumerate}[start=7]
+\item Seven
+\item Eight
+\end{enumerate}
+\end{document}
+",
+        with_document(),
+    )
+    .await;
+    assert_fold_ok(&start);
+    let items = blocks_labelled(&start, pb::BlockLabel::ListItem);
+    assert_eq!(texts(&items), ["Seven", "Eight"]);
+    assert_eq!(items[0].marker.as_deref(), Some("7."));
+    assert_eq!(items[1].marker.as_deref(), Some("8."));
+
+    let resume = parse_ok(
+        &client,
+        r"\begin{document}
+\begin{enumerate}
+\item One
+\item Two
+\begin{enumerate}
+\item Nested
+\end{enumerate}
+\end{enumerate}
+Between the lists.
+\begin{enumerate}[resume]
+\item Three
+\end{enumerate}
+\end{document}
+",
+        with_document(),
+    )
+    .await;
+    assert_fold_ok(&resume);
+    let items = blocks_labelled(&resume, pb::BlockLabel::ListItem);
+    assert_eq!(texts(&items), ["One", "Two", "Nested", "Three"]);
+    assert!(items[0].marker.is_none());
+    assert!(items[1].marker.is_none());
+    assert!(items[2].marker.is_none());
+    assert_eq!(items[3].marker.as_deref(), Some("3."));
+
+    let setcounter = parse_ok(
+        &client,
+        r"\begin{document}
+\begin{enumerate}
+\setcounter{enumi}{4}
+\item Five
+\item Six
+\setcounter{enumi}{9}
+\item Ten
+\end{enumerate}
+\end{document}
+",
+        with_document(),
+    )
+    .await;
+    assert_fold_ok(&setcounter);
+    let items = blocks_labelled(&setcounter, pb::BlockLabel::ListItem);
+    assert_eq!(texts(&items), ["Five", "Six", "Ten"]);
+    assert_eq!(items[0].marker.as_deref(), Some("5."));
+    assert_eq!(items[1].marker.as_deref(), Some("6."));
+    assert_eq!(items[2].marker.as_deref(), Some("10."));
+
+    let nested = parse_ok(
+        &client,
+        r"\begin{document}
+\begin{enumerate}
+\item Outer
+\begin{enumerate}
+\setcounter{enumii}{2}
+\item Third
+\end{enumerate}
+\end{enumerate}
+\end{document}
+",
+        with_document(),
+    )
+    .await;
+    assert_fold_ok(&nested);
+    let items = blocks_labelled(&nested, pb::BlockLabel::ListItem);
+    assert_eq!(texts(&items), ["Outer", "Third"]);
+    assert!(items[0].marker.is_none());
+    assert_eq!(items[1].marker.as_deref(), Some("3."));
+
+    let from_one = parse_ok(
+        &client,
+        r"\begin{document}
+\begin{enumerate}
+\setcounter{enumii}{5}
+\item One
+\item Two
+\end{enumerate}
+\end{document}
+",
+        with_document(),
+    )
+    .await;
+    assert_fold_ok(&from_one);
+    let items = blocks_labelled(&from_one, pb::BlockLabel::ListItem);
+    assert_eq!(texts(&items), ["One", "Two"]);
+    assert!(items[0].marker.is_none());
+    assert!(items[1].marker.is_none());
+
+    let folded = document(&start).expect("fold");
+    let markers: Vec<Option<String>> = folded
+        .texts
+        .iter()
+        .filter_map(|item| match item.item.as_ref()? {
+            doc::base_text_item::Item::ListItem(list) => Some(list.marker.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        markers,
+        [Some("7.".to_owned()), Some("8.".to_owned())],
+        "document.proto ListItem.marker carries the printed number"
+    );
+}
+
+#[tokio::test]
+async fn a_user_definition_wins_over_every_built_in_macro_in_flattened_text() {
+    let latex = r"\documentclass{article}
+\newcommand{\cref}[1]{Section~\ref{#1}}
+\newcommand{\citeauthor}[1]{#1 et al.}
+\renewcommand{\cite}[1]{(#1)}
+\renewcommand{\emph}[1]{*#1*}
+\renewcommand{\cellcolor}[2]{#2 on #1}
+\renewcommand{\multirow}[3]{#3 over #1}
+\renewcommand{\hfill}{FILL}
+\renewcommand{\setcounter}[2]{#1 is #2}
+\renewcommand{\par}{ PAR }
+\begin{document}
+\section{As in \cref{s}}
+
+\textbf{See \cref{s} here} and {\cref{t}}.
+
+word\footnote{See \cref{s}.}
+
+\setcounter{page}{4}, one\par two, \textbf{three\par four}.
+
+\begin{figure}\caption{As in \cref{s} above}\end{figure}
+
+\begin{tabular}{ll}
+\cref{s} & \citeauthor{Knuth} \\
+\cite{k} & \emph{e} \\
+\cellcolor{red}{x} & \multirow{2}{*}{y} \\
+a\hfill{}b & \setcounter{page}{4} \\
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let rows = table_rows(&events);
+    let cells: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            ["Section s", "Knuth et al."],
+            ["(k)", "*e*"],
+            ["x on red", "y over 2"],
+            ["aFILLb", "page is 4"],
+        ]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        [
+            "See Section s here and Section t.",
+            "word1",
+            "page is 4, one PAR two, three PAR four.",
+        ]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::SectionHeader)),
+        ["As in Section s"]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Footnote)),
+        ["See Section s."]
+    );
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Caption)),
+        ["As in Section s above"]
+    );
+}
+
+#[tokio::test]
+async fn a_redefined_block_macro_keeps_the_text_of_its_argument() {
+    let latex = r"\documentclass{article}
+\renewcommand{\section}[1]{\subsection{#1}}
+\renewcommand{\subsubsection}{\@startsection{subsubsection}{3}{0pt}{1ex}{1ex}{}}
+\renewcommand{\label}[1]{\oldlabel{#1}}
+\renewcommand{\hline}{\noalign{\hrule height 1pt}}
+\renewcommand{\cline}[1]{\oldcline{#1}}
+\begin{document}
+\section{Renamed}\label{sec:r}
+
+\subsubsection{Restyled}
+
+\begin{tabular}{l}
+\hline
+a \\
+\cline{1-1}
+b \\
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::SectionHeader)),
+        ["Renamed"]
+    );
+    // A definition without parameters only restyles the heading; its TeX
+    // internals are not document text.
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["Restyled"]
+    );
+    // Neither a label nor a table rule prints, however it is redefined.
+    let rows = table_rows(&events);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].cells[0].text, "a");
+    assert_eq!(rows[1].cells[0].text, "b");
+}
+
+#[tokio::test]
+async fn enumerate_numbers_do_not_overflow_at_either_end() {
+    let client = client().await;
+    for (body, expected) in [
+        (
+            r"\begin{enumerate}[start=-2147483648]\item a \item b\end{enumerate}",
+            ["-2147483648.", "-2147483647."],
+        ),
+        (
+            r"\begin{enumerate}[start=2147483647]\item a \item b\end{enumerate}",
+            ["2147483647.", "2147483648."],
+        ),
+        (
+            r"\begin{enumerate}\setcounter{enumi}{-2147483648}\item a \item b\end{enumerate}",
+            ["-2147483647.", "-2147483646."],
+        ),
+        (
+            r"\begin{enumerate}\setcounter{enumi}{2147483647}\item a \item b\end{enumerate}",
+            ["2147483648.", "2147483649."],
+        ),
+        (
+            r"\begin{enumerate}[start=5]\item a \setcounter{enumi}{-2147483648}\end{enumerate}
+\begin{enumerate}[resume]\item b\end{enumerate}",
+            ["5.", "-2147483647."],
+        ),
+        (
+            r"\begin{enumerate}[start=5]\item a \setcounter{enumi}{2147483647}\end{enumerate}
+\begin{enumerate}[resume]\item b\end{enumerate}",
+            ["5.", "2147483648."],
+        ),
+    ] {
+        let latex = format!("\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let events = match parse(&client, &latex, with_document()).await {
+            Ok(events) => events,
+            Err(status) => panic!("{body}: {status:?}"),
+        };
+        assert_fold_ok(&events);
+        let items = blocks_labelled(&events, pb::BlockLabel::ListItem);
+        let markers: Vec<&str> = items
+            .iter()
+            .map(|item| item.marker.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(markers, expected, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn layout_macro_arguments_on_the_next_line_do_not_leak() {
+    let latex = r"\begin{document}
+a \setcounter{page}%
+{4} b \setcounter
+{page}
+{5} c \rowcolors%
+{2}
+{gray!10}%
+{white} d
+
+\begin{tabular}{ll}
+\rowcolor%
+{gray} \cellcolor
+{green}a & \cellcolor%
+{red}b \\
+\arrayrulecolor
+{blue} c & \doublerulesepcolor%
+{pink} d \\
+\end{tabular}
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    let rows = table_rows(&events);
+    let cells: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["a b c d"]
+    );
+    assert_eq!(cells, [["a", "b"], ["c", "d"]]);
+}
+
+#[tokio::test]
+async fn macros_that_forbid_a_break_do_not_add_a_space() {
+    let latex = r"\begin{document}
+high\nolinebreak-quality, foo\nolinebreak[4]bar, a\nopagebreak.
+\end{document}
+";
+    let client = client().await;
+    let events = parse_ok(&client, latex, with_document()).await;
+    assert_fold_ok(&events);
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Paragraph)),
+        ["high-quality, foobar, a."]
+    );
+}
+
+#[tokio::test]
+async fn a_paragraph_break_with_no_text_before_it_keeps_the_label() {
+    let client = client().await;
+    for command in ["par", "newpage", "clearpage", "cleardoublepage"] {
+        let latex = format!(
+            "\\begin{{document}}\n\\label{{p:1}} \\{command} Hello world\n\nNext\n\\end{{document}}\n"
+        );
+        let events = parse_ok(&client, &latex, with_document()).await;
+        assert_fold_ok(&events);
+        let anchors: Vec<(&str, Option<&str>)> =
+            blocks_labelled(&events, pb::BlockLabel::Paragraph)
+                .iter()
+                .map(|block| (block.text.as_str(), block.anchor_id.as_deref()))
+                .collect();
+        assert_eq!(
+            anchors,
+            [("Hello world", Some("p:1")), ("Next", None)],
+            "\\{command}"
+        );
+    }
 }

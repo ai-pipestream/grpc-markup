@@ -52,7 +52,25 @@ pub(super) const CITATIONS: &[(&str, pb::ReferenceKind)] = &[
     ("cite", pb::ReferenceKind::Citation),
     ("citep", pb::ReferenceKind::Citation),
     ("citet", pb::ReferenceKind::Citation),
+    ("citealt", pb::ReferenceKind::Citation),
+    ("citealp", pb::ReferenceKind::Citation),
+    ("citeauthor", pb::ReferenceKind::Citation),
+    ("citeyear", pb::ReferenceKind::Citation),
+    ("citeyearpar", pb::ReferenceKind::Citation),
+    ("Cite", pb::ReferenceKind::Citation),
+    ("Citep", pb::ReferenceKind::Citation),
+    ("Citet", pb::ReferenceKind::Citation),
+    ("Citealt", pb::ReferenceKind::Citation),
+    ("Citealp", pb::ReferenceKind::Citation),
+    ("Citeauthor", pb::ReferenceKind::Citation),
+    ("Citeyear", pb::ReferenceKind::Citation),
     ("ref", pb::ReferenceKind::CrossRef),
+    ("pageref", pb::ReferenceKind::CrossRef),
+    ("autoref", pb::ReferenceKind::CrossRef),
+    ("cref", pb::ReferenceKind::CrossRef),
+    ("Cref", pb::ReferenceKind::CrossRef),
+    ("vref", pb::ReferenceKind::CrossRef),
+    ("nameref", pb::ReferenceKind::CrossRef),
     ("eqref", pb::ReferenceKind::EquationRef),
 ];
 
@@ -244,6 +262,54 @@ pub(super) const SPACES: &[&str] = &[
     "nobreakspace",
 ];
 
+/// Macros that stand in for a word break even when the source has no
+/// space on either side. Their arguments, if any, are layout and are
+/// discarded with the command. `\nolinebreak` and `\nopagebreak` are not
+/// among them: they forbid a break and print nothing.
+pub(super) const WORD_SEPARATORS: &[&str] = &[
+    "hspace",
+    "hskip",
+    "linebreak",
+    "pagebreak",
+    "smallskip",
+    "medskip",
+    "bigskip",
+    "newline",
+    "hfill",
+    "vfill",
+];
+
+/// Macros that end a paragraph. Flattened text still needs a word break;
+/// the walk also splits the surrounding run into two blocks.
+pub(super) const PARAGRAPH_BREAKS: &[&str] = &["par", "newpage", "clearpage", "cleardoublepage"];
+
+/// True when flattening `name` must leave a word break behind.
+pub(super) fn is_word_separator(name: &str) -> bool {
+    WORD_SEPARATORS.contains(&name) || PARAGRAPH_BREAKS.contains(&name)
+}
+
+/// True for macros that produce their own block rather than inline text.
+pub(super) fn is_structural(name: &str) -> bool {
+    HEADINGS.iter().any(|(heading, _)| *heading == name)
+        || matches!(
+            name,
+            "title"
+                | "author"
+                | "date"
+                | "caption"
+                | "footnote"
+                | "marginpar"
+                | "includegraphics"
+                | "input"
+                | "include"
+        )
+}
+
+/// True when the walk should flush the current paragraph at `name`.
+pub(super) fn is_paragraph_break(name: &str) -> bool {
+    PARAGRAPH_BREAKS.contains(&name)
+}
+
 /// Control symbols that print nothing and carry no text: the negative
 /// thin space, the discretionary hyphen, the italic correction, and the
 /// sentence-spacing marker.
@@ -300,6 +366,23 @@ pub(super) fn is_table_rule(name: &str) -> bool {
     TABLE_RULES.contains(&name)
 }
 
+/// Table color macros whose arguments are layout, not cell text.
+/// `\cellcolor` takes an optional `[model]` and a `{color}`; `\rowcolor`
+/// may also take two overhangs after the color. A bracket after
+/// `\cellcolor` is cell text and must stay.
+pub(super) const TABLE_COLORS: &[&str] = &[
+    "cellcolor",
+    "rowcolor",
+    "rowcolors",
+    "arrayrulecolor",
+    "doublerulesepcolor",
+];
+
+/// True when `name` is a table color macro whose arguments are dropped.
+pub(super) fn is_table_color(name: &str) -> bool {
+    TABLE_COLORS.contains(&name)
+}
+
 /// Environments whose leading bracket and brace arguments set layout
 /// geometry (widths, heights, languages, widths of columns) rather than
 /// content. Each spec lists `'['` for an optional bracket argument and
@@ -350,7 +433,6 @@ pub(super) const GREEDY_IGNORED: &[&str] = &[
     "theoremstyle",
     "setlength",
     "addtolength",
-    "setcounter",
     "newcounter",
     "newlength",
     "vspace",
