@@ -443,3 +443,23 @@ async fn an_address_in_a_sentence_and_the_label_of_a_list_stay_in_place() {
         .collect();
     assert_eq!(texts, ["Write to a@b.org, please.", "one", "two"]);
 }
+
+#[tokio::test]
+async fn an_ampersand_in_an_argument_is_kept() {
+    let events = body(
+        r"See \nolinkurl{http://e.org/?a=1&b=2--3} and \web{x&y}.
+
+A \doi{10.1/a--b} and \mintinline{c}{x-- & 'y'}, not \emph{p--q}. See \path{/a}.
+
+\begin{tabular}{ll}\nolinkurl{http://e.org/?a=1&b=2} & c\end{tabular}",
+    )
+    .await;
+    assert_eq!(
+        paragraphs(&events),
+        [
+            "See http://e.org/?a=1&b=2--3 and x&y.",
+            "A 10.1/a--b and x-- & 'y', not p–q. See /a."
+        ]
+    );
+    assert_eq!(rows(&events), [["http://e.org/?a=1&b=2", "c"]]);
+}

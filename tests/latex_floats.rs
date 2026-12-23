@@ -833,7 +833,8 @@ async fn a_picture_that_makes_no_block_is_not_one_of_the_float() {
 \includegraphics{b}\caption{B}\end{figure}
 \begin{figure}\marginpar{\includegraphics{side}}\includegraphics{c}\caption{C}
 \includegraphics{d}\caption{D}\end{figure}
-\begin{figure}\includegraphics{}\includegraphics{e}\caption{E}
+\begin{figure}\includegraphics{}\includegraphics{{}}
+\begin{filecontents}{x.tex}\includegraphics{x}\end{filecontents}\includegraphics{e}\caption{E}
 \includegraphics{f}\caption{F}\end{figure}",
     )
     .await;

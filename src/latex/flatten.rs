@@ -9,8 +9,8 @@ use crate::spans::{Inline, Mark};
 use super::macros::{Flattened, Macros, scan_balanced_brace, scan_balanced_bracket};
 use super::parser::{Node, Parser};
 use super::vocab::{
-    ASSIGNED, BARE_IGNORED, ESCAPED, INVISIBLE, LONGTABLE_MARKS, SPACES, SUB_FLOATS, TABULAR_ENVS,
-    accent_named, accented, box_spec, citation_kind, front_matter_role, ignored_spec,
+    ASSIGNED, BARE_IGNORED, ESCAPED, INVISIBLE, LITERAL_ARGS, LONGTABLE_MARKS, SPACES, SUB_FLOATS,
+    TABULAR_ENVS, accent_named, accented, box_spec, citation_kind, front_matter_role, ignored_spec,
     is_table_color, is_table_rule, is_text_wrapper, is_word_separator, symbol, wrapper_mark,
 };
 
@@ -44,15 +44,7 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
 fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
     for node in nodes {
         match node {
-            Node::Text(text) => out.push(text),
-            Node::Cells(cells) => {
-                for (at, text) in cells.split('&').enumerate() {
-                    if at > 0 {
-                        out.space();
-                    }
-                    out.push(text);
-                }
-            }
+            Node::Text(text) | Node::Cells(text) => out.push(text),
             Node::Group(inner) => flatten_into(inner, macros, depth, out),
             Node::Math { text, .. } => {
                 let expanded = expand_math_raw(text, macros);
@@ -212,9 +204,12 @@ pub(super) fn flatten_macro(
                 flatten_into(arg, macros, depth, out);
             }
         }
-        // The arguments before the last are geometry; what follows a front
-        // matter macro inside other text is a word of its own.
-        _ if box_spec(name).is_some() || matches!(name, "multicolumn" | "multirow") => {
+        // The arguments before the last are geometry or a language; what
+        // follows a front matter macro inside other text is a word of its own.
+        _ if box_spec(name).is_some()
+            || LITERAL_ARGS.contains(&name)
+            || matches!(name, "multicolumn" | "multirow") =>
+        {
             if let Some(arg) = args.last() {
                 flatten_into(arg, macros, depth, out);
             }

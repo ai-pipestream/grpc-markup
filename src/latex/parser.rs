@@ -12,9 +12,9 @@ use crate::parse::{Cancel, ParseError};
 use super::macros::CustomMacro;
 use super::shows::Shows;
 use super::vocab::{
-    ASSIGNED, BOX_SPECS, CITATIONS, HEADINGS, IGNORED_SPECS, MATH_ENVS, SUB_FLOATS, TAB_STOPS,
-    VERBATIM_ENVS, accent_named, front_matter_role, is_picture, is_text_wrapper, layout_env_spec,
-    symbol, takes_a_name,
+    ASSIGNED, BOX_SPECS, CITATIONS, HEADINGS, IGNORED_SPECS, LITERAL_ARGS, MATH_ENVS, SUB_FLOATS,
+    TAB_STOPS, VERBATIM_ENVS, accent_named, front_matter_role, is_picture, is_text_wrapper,
+    layout_env_spec, symbol, takes_a_name,
 };
 use super::{CANCEL_STRIDE, MAX_ENV_NAME, MAX_NESTING};
 
@@ -39,8 +39,10 @@ fn empty_custom_macros() -> &'static HashMap<String, CustomMacro> {
 pub(super) enum Node {
     /// A character run, comments stripped.
     Text(String),
-    /// A character run with alignment tabs, each `&` a cell boundary inside
-    /// a table. One node for the run keeps large tables small.
+    /// A character run with alignment tabs: each `&` is a cell boundary in
+    /// a table and a break in running text. In an argument it is text, since
+    /// a macro this reader does not know may take an address or code. One
+    /// node for the run keeps large tables small.
     Cells(String),
     /// A `{...}` group.
     Group(Vec<Node>),
@@ -132,7 +134,8 @@ pub(super) fn signature(name: &str) -> Sig {
         }
         "cline" | "cmidrule" => return Sig::Rule(1),
         "specialrule" => return Sig::Rule(3),
-        "href" | "textcolor" | "colorbox" | "captionof" | "texorpdfstring" | "subcaptionbox" => {
+        "href" | "textcolor" | "colorbox" | "captionof" | "texorpdfstring" | "subcaptionbox"
+        | "mintinline" => {
             return Sig::Fixed(2);
         }
         "multicolumn" => return Sig::Fixed(3),
@@ -148,6 +151,7 @@ pub(super) fn signature(name: &str) -> Sig {
         || front_matter_role(name).is_some()
         || SUB_FLOATS.contains(&name)
         || is_picture(name)
+        || LITERAL_ARGS.contains(&name)
         || matches!(
             name,
             "title"
@@ -515,7 +519,7 @@ impl<'t> Parser<'t> {
 
     fn parse_builtin_macro(&mut self, base: &str) -> Node {
         let outer = self.literal;
-        self.literal |= takes_a_name(base) || base == "texttt";
+        self.literal |= takes_a_name(base) || base == "texttt" || LITERAL_ARGS.contains(&base);
         let node = self.read_builtin_macro(base);
         self.literal = outer;
         node

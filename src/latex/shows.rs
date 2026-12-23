@@ -91,6 +91,10 @@ impl Shows {
 
     /// What an environment holds.
     pub(super) fn in_environment(name: &str, body: &[Node]) -> Self {
+        // Another file, of which the walk shows nothing.
+        if name.trim_end_matches('*') == "filecontents" {
+            return Self::BLOCK;
+        }
         let inner = Self::of(body);
         if TABULAR_ENVS.contains(&name.trim_end_matches('*')) {
             // A picture in a cell makes no block, so a caption that waits for
@@ -125,7 +129,9 @@ impl Shows {
 
 /// True for an argument with nothing in it.
 fn is_blank(nodes: &[Node]) -> bool {
-    nodes
-        .iter()
-        .all(|node| matches!(node, Node::Text(text) if text.trim().is_empty()))
+    nodes.iter().all(|node| match node {
+        Node::Text(text) => text.trim().is_empty(),
+        Node::Group(inner) => is_blank(inner),
+        _ => false,
+    })
 }

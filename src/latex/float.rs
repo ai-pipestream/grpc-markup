@@ -539,7 +539,7 @@ pub(super) fn stated_kind(stated: &str) -> Option<FloatKind> {
 /// and not to the environment itself.
 fn is_transparent(name: &str, shows: Shows) -> bool {
     let base = name.trim_end_matches('*');
-    if TABULAR_ENVS.contains(&base) {
+    if TABULAR_ENVS.contains(&base) || base == "filecontents" {
         return false;
     }
     match float_env(base) {

@@ -678,6 +678,18 @@ pub(super) fn takes_a_name(name: &str) -> bool {
         || matches!(name, "label" | "bibitem" | "input" | "include")
 }
 
+/// Macros that print an address, a number or code: dashes, quotes and `&` in
+/// it are printed as they are.
+pub(super) const LITERAL_ARGS: &[&str] = &[
+    "nolinkurl",
+    "path",
+    "doi",
+    "eprint",
+    "detokenize",
+    "code",
+    "mintinline",
+];
+
 /// What a float holds first and foremost, which is what its caption names.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FloatKind {
