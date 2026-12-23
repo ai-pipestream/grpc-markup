@@ -483,6 +483,32 @@ async fn text_symbols_reach_the_text() {
 }
 
 #[tokio::test]
+async fn a_display_environment_keeps_the_name_its_body_needs() {
+    let client = client().await;
+    let events = parse_ok(
+        &client,
+        "\\newcommand{\\be}{\\begin{equation}}\\newcommand{\\ee}{\\end{equation}}\n\
+         \\def\\R{\\mathbb{R}}\n\\begin{document}\n\
+         \\begin{align*}a &= b \\\\ c &= d \\label{eq:x}\\end{align*}\n\
+         \\begin{equation}[A,B]=0\\end{equation}\n\
+         \\begin{displaymath}x\\end{displaymath}\n\
+         \\be x \\in \\R \\ee Then text.\n\\end{document}\n",
+        options(pb::MarkupFormat::Latex),
+    )
+    .await;
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Formula)),
+        [
+            "\\begin{align*}a &= b \\\\ c &= d \\end{align*}",
+            "\\begin{equation}[A,B]=0\\end{equation}",
+            "x",
+            "\\begin{equation} x \\in \\mathbb{R} \\end{equation}",
+        ]
+    );
+    assert_eq!(paragraphs(&events), ["Then text."]);
+}
+
+#[tokio::test]
 async fn an_environment_the_document_defines_over_a_formula_is_a_formula() {
     let client = client().await;
     let events = parse_ok(
@@ -495,7 +521,10 @@ async fn an_environment_the_document_defines_over_a_formula_is_a_formula() {
     .await;
     assert_eq!(
         texts(&blocks_labelled(&events, pb::BlockLabel::Formula)),
-        ["x = \\frac{1}{2}", "\\bar{y}"]
+        [
+            "\\begin{equation}x = \\frac{1}{2}\\end{equation}",
+            "\\bar{y}"
+        ]
     );
 }
 

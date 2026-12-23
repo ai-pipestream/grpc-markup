@@ -267,7 +267,7 @@ async fn display_math_is_a_formula_with_its_label_removed() {
     let events = parse_ok(&client, LATEX, options(pb::MarkupFormat::Latex)).await;
     assert_eq!(
         texts(&blocks_labelled(&events, pb::BlockLabel::Formula)),
-        ["E = mc^2"]
+        ["\\begin{equation}\nE = mc^2 \n\\end{equation}"]
     );
 
     let brackets = parse_ok(
@@ -481,7 +481,10 @@ async fn labels_become_anchors_and_references_point_at_them() {
     );
 
     let formulas = blocks_labelled(&events, pb::BlockLabel::Formula);
-    assert_eq!(texts(&formulas), ["E = mc^2"]);
+    assert_eq!(
+        texts(&formulas),
+        ["\\begin{equation}\nE = mc^2\n\\end{equation}"]
+    );
     assert_eq!(
         formulas[0].anchor_id.as_deref(),
         Some("eq:mass"),

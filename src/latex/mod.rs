@@ -43,7 +43,8 @@
 //!   `BLOCK_LABEL_CODE` (a `[language=x]` option declares the language);
 //!   `tikzpicture` keeps its source as code declared `tikz`.
 //! - `equation` and its display-math family, `$$..$$` and `\[..\]` are
-//!   `BLOCK_LABEL_FORMULA`, verbatim with `\label{...}` lifted out into the
+//!   `BLOCK_LABEL_FORMULA`, verbatim in their environment (alignment is in
+//!   its name) with `\label{...}` lifted out into the
 //!   block's `anchor_id`, which is what an `\eqref` resolves to; `$..$`
 //!   stays inline in the enclosing text as a math run.
 //! - `\includegraphics` is an `ImageBlock` with the path verbatim; a

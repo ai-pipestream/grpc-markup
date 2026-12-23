@@ -445,7 +445,15 @@ impl Walk<'_, '_> {
                 })?;
                 self.nodes(body, ctx)
             }
-            _ if MATH_ENVS.contains(&base) => self.formula(raw, None),
+            // The body has no other delimiters.
+            "displaymath" | "math" | "dmath" => self.formula(raw, None),
+            // Alignment and numbering are in the name of the environment.
+            _ if MATH_ENVS.contains(&base) => {
+                if raw.trim().is_empty() {
+                    return Ok(());
+                }
+                self.formula(&format!("\\begin{{{name}}}{raw}\\end{{{name}}}"), None)
+            }
             _ if self.macros.theorems.contains_key(base) || THEOREM_ENVS.contains(&base) => {
                 self.emit_theorem_lead(base, opt, false)?;
                 self.nodes(body, ctx)
