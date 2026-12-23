@@ -666,3 +666,35 @@ fn end_tags_that_match_nothing_open_stay_linear() {
     outcome.within(Duration::from_secs(5));
     assert_eq!(outcome.cue_text().trim(), "x");
 }
+
+#[test]
+fn nested_floats_cost_their_size_and_not_their_depth_times_it() {
+    let payload = "{a}".repeat(80_000);
+    let caption = "\\includegraphics{x}\\caption{c}";
+    let mut times = Vec::new();
+    for (open, close) in [
+        ("\\begin{center}", "\\end{center}"),
+        ("\\begin{minipage}{1cm}", "\\end{minipage}"),
+        ("\\begin{figure}", "\\end{figure}"),
+        ("\\subfloat[s]{", "}"),
+        ("\\fbox{", "}"),
+        ("\\begin{itemize}\\item ", "\\end{itemize}"),
+    ] {
+        let nested = |depth: usize| {
+            let document = format!(
+                "{}{payload}{caption}{}",
+                open.repeat(depth),
+                close.repeat(depth)
+            );
+            let outcome = hostile(Format::Latex, document);
+            outcome.status();
+            outcome.elapsed
+        };
+        // The least of a few runs, since other tests share the machine.
+        let least = |depth: usize| (0..3).map(|_| nested(depth)).min().expect("three runs");
+        times.push((open, least(1), least(110)));
+    }
+    for (open, flat, deep) in times {
+        assert!(deep < flat * 8, "{open}: {deep:?} against {flat:?}");
+    }
+}

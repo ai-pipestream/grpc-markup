@@ -4,22 +4,23 @@
 
 use std::collections::HashMap;
 
-use crate::parse::{Block, Cancel, Emitter, Image, ParseError};
+use crate::parse::{Block, Emitter, Image, ParseError};
 use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
 
-use super::flatten::{clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_nodes};
+use super::flatten::{
+    clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_name, flatten_nodes,
+};
 use super::float::{Float, is_sub_float, label_in};
 use super::macros::{Flattened, Macros};
-use super::parser::{Node, Parser};
-use super::table::emit_tabular;
+use super::parser::Node;
+use super::shows::Shows;
 use super::vocab::{
     HEADINGS, MATH_ENVS, TABULAR_ENVS, THEOREM_ENVS, float_env, front_matter_role,
-    is_paragraph_break, is_picture, is_structural, layout_env_spec,
+    is_paragraph_break, is_picture, is_structural, layout_env_spec, takes_a_name,
 };
 
-/// The counter of each enumerate level; LaTeX allows four levels.
-const ENUMERATE_COUNTERS: [&str; 4] = ["enumi", "enumii", "enumiii", "enumiv"];
+mod list;
 
 /// What the surrounding structure makes of a flushed text run.
 #[derive(Clone, Default)]
@@ -57,7 +58,13 @@ pub(super) struct Walk<'w, 'e> {
 impl Walk<'_, '_> {
     /// Process a node run: buffer inline content, flush at block boundaries.
     pub(super) fn nodes(&mut self, nodes: &[Node], ctx: &Ctx) -> Result<(), ParseError> {
+        self.nodes_after("", nodes, ctx)
+    }
+
+    /// [`Self::nodes`] with `lead` as the first text.
+    fn nodes_after(&mut self, lead: &str, nodes: &[Node], ctx: &Ctx) -> Result<(), ParseError> {
         let mut buffer = Inline::default();
+        buffer.push(lead);
         self.walk_nodes_into(nodes, ctx, &mut buffer)?;
         self.flush(&mut buffer, ctx)?;
         self.emit_flattened_notes()
@@ -111,6 +118,7 @@ impl Walk<'_, '_> {
                     opt2,
                     args,
                     raw_args,
+                    ..
                 } => self.walk_macro_node(
                     nodes,
                     index,
@@ -129,9 +137,15 @@ impl Walk<'_, '_> {
                     arg,
                     raw,
                     body,
+                    shows,
                 } => {
                     self.flush(buffer, ctx)?;
-                    self.environment(name, opt.as_deref(), arg.as_deref(), raw, body, ctx)?;
+                    let kind = float_env(name.trim_end_matches('*'));
+                    if let Some((kind, always)) = kind {
+                        self.float(kind, always, *shows, body, ctx)?;
+                    } else {
+                        self.environment(name, opt.as_deref(), arg.as_deref(), raw, body, ctx)?;
+                    }
                     self.emit_flattened_notes()?;
                 }
             }
@@ -155,9 +169,7 @@ impl Walk<'_, '_> {
     ) -> Result<(), ParseError> {
         if self.macros.overrides(name) {
             if let Some(expanded) = self.macros.enter_expansion(name, raw_args) {
-                let sub_nodes =
-                    Parser::with_custom(&expanded, Cancel::default(), &self.macros.defs)
-                        .nodes(None);
+                let sub_nodes = self.macros.parse_expansion(&expanded);
                 let res = self.walk_nodes_into(&sub_nodes, ctx, buffer);
                 self.macros.exit_expansion(name);
                 res?;
@@ -169,10 +181,14 @@ impl Walk<'_, '_> {
         }
         if name == "label" {
             if *claimed != Some(index)
+                && !self.macros.is_claimed(args)
                 && let Some(key) = label_key(args, &self.macros)
             {
                 self.pending_anchor = Some(key);
             }
+            return Ok(());
+        }
+        if matches!(name, "caption" | "captionof") && self.macros.is_claimed(args) {
             return Ok(());
         }
         if is_paragraph_break(name) {
@@ -324,7 +340,13 @@ impl Walk<'_, '_> {
         }
         let arg_text = args
             .last()
-            .map(|arg| flatten_nodes(arg, &self.macros))
+            .map(|arg| {
+                if takes_a_name(name) {
+                    flatten_name(arg, &self.macros, 0)
+                } else {
+                    flatten_nodes(arg, &self.macros)
+                }
+            })
             .unwrap_or_default();
         if let Some((_, level)) = HEADINGS.iter().find(|(heading, _)| *heading == name) {
             if arg_text.is_empty() {
@@ -424,9 +446,6 @@ impl Walk<'_, '_> {
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
         let base = name.trim_end_matches('*');
-        if let Some((kind, always)) = float_env(base) {
-            return self.float(kind, always, body, ctx);
-        }
         if layout_env_spec(name)
             .or_else(|| layout_env_spec(base))
             .is_some()
@@ -473,11 +492,7 @@ impl Walk<'_, '_> {
             "itemize" => self.list(body, false, None, ctx),
             "enumerate" => self.list(body, true, opt, ctx),
             "description" => self.list(body, false, None, ctx),
-            _ if TABULAR_ENVS.contains(&base) => {
-                let (body, table, notes) = self.float_table(body);
-                emit_tabular(self.emitter, &self.macros, table, &body)?;
-                self.emit_notes(notes)
-            }
+            _ if TABULAR_ENVS.contains(&base) => self.tabular(body),
             "verbatim" | "lstlisting" | "minted" => self.emit_code_env(base, opt, arg, raw),
             "tikzpicture" => self.emit_tikz_env(raw),
             "thebibliography" => {
@@ -614,143 +629,6 @@ impl Walk<'_, '_> {
             role: base.to_owned(),
             text,
             spans,
-            ..Block::default()
-        })
-    }
-
-    /// An `itemize` / `enumerate` / `description` body: nodes split on
-    /// `\item`, each item's runs flushed as list items.
-    fn list(
-        &mut self,
-        body: &[Node],
-        enumerated: bool,
-        options: Option<&str>,
-        ctx: &Ctx,
-    ) -> Result<(), ParseError> {
-        let depth = ctx.list.map_or(1, |(_, depth)| depth + 1);
-        let (leading, items) = split_list_items(body);
-        let numbers = if enumerated {
-            Some(self.enumerate_numbers(options, &leading, &items))
-        } else {
-            None
-        };
-        let marked = numbers
-            .as_ref()
-            .is_some_and(|numbers| *numbers != (1..).take(numbers.len()).collect::<Vec<i64>>());
-        if enumerated {
-            self.enumerate_depth += 1;
-        }
-        let result = (|| {
-            for (index, item) in items.iter().enumerate() {
-                let marker = marked.then(|| {
-                    let number = numbers.as_ref().expect("enumerated numbers")[index];
-                    format!("{number}.")
-                });
-                let item_ctx = Ctx {
-                    quote: ctx.quote,
-                    list: Some((enumerated, depth)),
-                    marker,
-                };
-                let mut current = Vec::new();
-                if let Some(term) = item.term.as_deref() {
-                    current.push(Node::Text(format!("{}: ", term.trim())));
-                }
-                current.extend(item.nodes.iter().cloned());
-                if !current.is_empty() {
-                    self.nodes(&current, &item_ctx)?;
-                }
-            }
-            if items.is_empty() && !leading.is_empty() {
-                self.nodes(&leading, ctx)?;
-            }
-            Ok(())
-        })();
-        if enumerated {
-            self.enumerate_depth = self.enumerate_depth.saturating_sub(1);
-        }
-        result
-    }
-
-    /// The numbers LaTeX prints for one enumerate, from `start`, `resume`
-    /// and `\setcounter` of this level's counter. The source writes 32-bit
-    /// numbers; counting on from one in 64 bits cannot overflow.
-    fn enumerate_numbers(
-        &mut self,
-        options: Option<&str>,
-        leading: &[Node],
-        items: &[ListItem],
-    ) -> Vec<i64> {
-        let level = self.enumerate_depth.min(3) as usize;
-        let mut counter =
-            enumerate_start(options, self.enumerate_last[level], &self.enumerate_series) - 1;
-        apply_setcounter(
-            leading,
-            ENUMERATE_COUNTERS[level],
-            &mut counter,
-            &self.macros,
-        );
-        let mut numbers = Vec::with_capacity(items.len());
-        for item in items {
-            counter += 1;
-            numbers.push(counter);
-            apply_setcounter(
-                &item.nodes,
-                ENUMERATE_COUNTERS[level],
-                &mut counter,
-                &self.macros,
-            );
-        }
-        self.enumerate_last[level] = counter;
-        for name in enumerate_series(options) {
-            self.enumerate_series.insert(name.to_owned(), counter);
-        }
-        numbers
-    }
-
-    /// A `thebibliography` body: one list item per `\bibitem`, its key the
-    /// anchor every `\cite` of that entry resolves to rather than a
-    /// bracketed prefix on the text.
-    fn bibliography(&mut self, body: &[Node]) -> Result<(), ParseError> {
-        let mut current = Inline::default();
-        let mut key: Option<String> = None;
-        let mut in_item = false;
-        for node in body {
-            if !in_item && matches!(node, Node::Group(_)) {
-                // The environment's widest-label argument (`{9}`), not an
-                // entry.
-                continue;
-            }
-            if let Node::Macro { name, args, .. } = node
-                && name == "bibitem"
-            {
-                if in_item {
-                    self.bib_entry(&mut current, key.take())?;
-                }
-                in_item = true;
-                key = label_key(args, &self.macros);
-                continue;
-            }
-            flatten_into(std::slice::from_ref(node), &self.macros, 0, &mut current);
-        }
-        if in_item {
-            self.bib_entry(&mut current, key)?;
-        }
-        Ok(())
-    }
-
-    /// One bibliography entry, anchored by its `\bibitem` key.
-    fn bib_entry(&mut self, current: &mut Inline, key: Option<String>) -> Result<(), ParseError> {
-        let (text, spans) = current.take();
-        if text.is_empty() {
-            return Ok(());
-        }
-        self.emitter.text_block(Block {
-            label: pb::BlockLabel::ListItem,
-            role: "bibliography".to_owned(),
-            text,
-            list_depth: Some(1),
-            spans,
-            anchor_id: key,
             ..Block::default()
         })
     }
@@ -943,7 +821,7 @@ fn graphics_option(options: Option<&str>, key: &str) -> Option<String> {
 /// The `\label` key of a label macro's argument.
 pub(super) fn label_key(args: &[Vec<Node>], macros: &Macros) -> Option<String> {
     args.first()
-        .map(|arg| flatten_nodes(arg, macros))
+        .map(|arg| flatten_name(arg, macros, 0))
         .filter(|key| !key.is_empty())
 }
 
@@ -954,6 +832,9 @@ fn label_after(nodes: &[Node], index: usize, macros: &Macros) -> Option<(String,
     for (at, node) in nodes.iter().enumerate().skip(index + 1) {
         match node {
             Node::Text(text) if text.trim().is_empty() => {}
+            Node::Macro { name, args, .. }
+                if matches!(name.as_str(), "label" | "caption" | "captionof")
+                    && macros.is_claimed(args) => {}
             Node::Macro { name, args, .. } if name == "label" => {
                 return label_key(args, macros).map(|key| (key, at));
             }
@@ -963,42 +844,6 @@ fn label_after(nodes: &[Node], index: usize, macros: &Macros) -> Option<(String,
     None
 }
 
-/// One `\item` of a list, with the optional description term.
-struct ListItem {
-    term: Option<String>,
-    nodes: Vec<Node>,
-}
-
-/// Split a list body into the nodes before the first `\item` and the items.
-fn split_list_items(body: &[Node]) -> (Vec<Node>, Vec<ListItem>) {
-    let mut leading = Vec::new();
-    let mut items = Vec::new();
-    let mut current: Option<ListItem> = None;
-    for node in body {
-        if let Node::Macro { name, opt, .. } = node
-            && name == "item"
-        {
-            if let Some(item) = current.take() {
-                items.push(item);
-            }
-            current = Some(ListItem {
-                term: opt.clone(),
-                nodes: Vec::new(),
-            });
-            continue;
-        }
-        if let Some(item) = current.as_mut() {
-            item.nodes.push(node.clone());
-        } else {
-            leading.push(node.clone());
-        }
-    }
-    if let Some(item) = current {
-        items.push(item);
-    }
-    (leading, items)
-}
-
 /// True when a proof note closes with its own punctuation, quotes aside, so
 /// it gets no full stop. A theorem note is closed by its bracket instead.
 fn ends_in_punctuation(note: &str) -> bool {
@@ -1006,107 +851,7 @@ fn ends_in_punctuation(note: &str) -> bool {
         .ends_with(['.', '!', '?', ':', ';', ',', '…', '。', '！', '？', '：'])
 }
 
-/// The enumitem series an enumerate starts (`series=x`) or continues
-/// (`resume=x`, `resume*=x`), whose last number later lists resume.
-fn enumerate_series(options: Option<&str>) -> Vec<&str> {
-    let mut names = Vec::new();
-    for entry in split_top_level_commas(options.unwrap_or_default()) {
-        if let Some((key, name)) = entry.split_once('=')
-            && matches!(key.trim(), "series" | "resume" | "resume*")
-        {
-            names.push(series_name(name));
-        }
-    }
-    names
-}
-
-/// A series name without the blanks and braces around it.
-fn series_name(raw: &str) -> &str {
-    raw.trim().trim_matches(['{', '}']).trim()
-}
-
-/// The first number of an enumerate from enumitem `start` / `resume`.
-fn enumerate_start(options: Option<&str>, resume_from: i64, series: &HashMap<String, i64>) -> i64 {
-    let mut start = 1;
-    let Some(options) = options else {
-        return start;
-    };
-    for entry in split_top_level_commas(options) {
-        let entry = entry.trim();
-        if entry.eq_ignore_ascii_case("resume") || entry.eq_ignore_ascii_case("resume*") {
-            start = resume_from + 1;
-        } else if let Some((key, value)) = entry.split_once('=')
-            && key.trim().eq_ignore_ascii_case("start")
-            && let Some(number) = parse_int(value)
-        {
-            start = i64::from(number);
-        } else if let Some((key, name)) = entry.split_once('=')
-            && matches!(key.trim(), "resume" | "resume*")
-        {
-            start = series.get(series_name(name)).map_or(1, |last| last + 1);
-        }
-    }
-    start
-}
-
-/// Apply `\setcounter{counter}{N}` found in `nodes` to `value`. Nested
-/// lists keep their own counters and are not descended into.
-fn apply_setcounter(nodes: &[Node], counter: &str, value: &mut i64, macros: &Macros) {
-    for node in nodes {
-        match node {
-            Node::Macro { name, args, .. } if name == "setcounter" => {
-                let Some(which) = args.first().map(|arg| flatten_nodes(arg, macros)) else {
-                    continue;
-                };
-                if which.trim() != counter {
-                    continue;
-                }
-                if let Some(number) = args
-                    .get(1)
-                    .map(|arg| flatten_nodes(arg, macros))
-                    .and_then(|text| parse_int(&text))
-                {
-                    *value = i64::from(number);
-                }
-            }
-            Node::Group(inner) => apply_setcounter(inner, counter, value, macros),
-            Node::Environment { name, body, .. } => {
-                let base = name.trim_end_matches('*');
-                if matches!(base, "enumerate" | "itemize" | "description") {
-                    continue;
-                }
-                apply_setcounter(body, counter, value, macros);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// `text` as an integer, or `None` when it is not a plain integer.
-fn parse_int(text: &str) -> Option<i32> {
-    let text = text.trim().trim_matches(|c| c == '{' || c == '}').trim();
-    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
 /// True when nodes hold only inline content.
 fn text_only(nodes: &[Node]) -> bool {
-    nodes.iter().all(|node| match node {
-        Node::Environment { .. } => false,
-        Node::Group(inner) => text_only(inner),
-        Node::Macro { name, args, .. } => {
-            !HEADINGS.iter().any(|(heading, _)| *heading == name)
-                && !matches!(
-                    name.as_str(),
-                    "title" | "author" | "caption" | "captionof" | "footnote"
-                )
-                && !is_picture(name)
-                && !is_sub_float(name)
-                && args.iter().all(|arg| text_only(arg))
-        }
-        _ => true,
-    })
+    !Shows::any(nodes, Shows::BLOCK)
 }

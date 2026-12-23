@@ -19,6 +19,15 @@ pub(super) fn flatten_nodes(nodes: &[Node], macros: &Macros) -> String {
     flatten_nodes_at(nodes, macros, 0)
 }
 
+/// [`flatten_nodes`] for a key, a path or an address: what a macro of the
+/// document puts in it keeps its dashes and quotes too.
+pub(super) fn flatten_name(nodes: &[Node], macros: &Macros, depth: usize) -> String {
+    let outer = macros.literal.replace(true);
+    let name = flatten_nodes_at(nodes, macros, depth);
+    macros.literal.set(outer);
+    name
+}
+
 /// [`flatten_nodes`] at a given expansion depth.
 pub(super) fn flatten_nodes_at(nodes: &[Node], macros: &Macros, depth: usize) -> String {
     let mut out = Inline::default();
@@ -52,6 +61,7 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                 opt2,
                 args,
                 raw_args,
+                ..
             } => {
                 flatten_macro(
                     name,
@@ -203,6 +213,7 @@ pub(super) fn flatten_macro(
                 out.space();
             }
         }
+        "caption" | "captionof" if macros.is_claimed(args) => {}
         "caption" | "captionof" => {
             if let Some(arg) = args.last() {
                 let mut body = Inline::default();
@@ -275,7 +286,7 @@ fn flatten_citation(
             .trim()
             .to_owned()
     };
-    let keys = flatten_nodes_at(arg, macros, depth);
+    let keys = flatten_name(arg, macros, depth);
     if keys.trim_matches([',', ' ']).is_empty() {
         return;
     }
@@ -306,7 +317,7 @@ fn flatten_citation(
 
 fn flatten_url(args: &[Vec<Node>], macros: &Macros, depth: usize, out: &mut Inline) {
     if let Some(arg) = args.first() {
-        let url = flatten_nodes_at(arg, macros, depth);
+        let url = flatten_name(arg, macros, depth);
         if !url.is_empty() {
             out.open_link(&url, None);
             out.push(&url);
@@ -316,7 +327,7 @@ fn flatten_url(args: &[Vec<Node>], macros: &Macros, depth: usize, out: &mut Inli
 }
 
 fn flatten_href(args: &[Vec<Node>], macros: &Macros, depth: usize, out: &mut Inline) {
-    let url = args.first().map(|arg| flatten_nodes_at(arg, macros, depth));
+    let url = args.first().map(|arg| flatten_name(arg, macros, depth));
     let display = args.get(1).map(|arg| flatten_nodes_at(arg, macros, depth));
     match (display, url) {
         (Some(display), Some(url)) if !display.is_empty() && !url.is_empty() => {
@@ -359,7 +370,7 @@ fn flatten_custom_or_unknown(
 ) {
     if macros.defs.contains_key(name) {
         if let Some((expanded, _guard)) = macros.try_expand(name, raw_args) {
-            let nodes = Parser::with_custom(&expanded, Cancel::default(), &macros.defs).nodes(None);
+            let nodes = macros.parse_expansion(&expanded);
             flatten_into(&nodes, macros, depth + 1, out);
         }
         for arg in args {

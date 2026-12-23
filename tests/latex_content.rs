@@ -1,356 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What a LaTeX document prints reaches the stream, and what it does not
-//! print stays out: table shapes, captions, layout arguments, front matter.
+//! print stays out: layout arguments, characters, front matter.
 
 mod common;
 
-use common::{
-    blocks_labelled, client, document, images, options, parse_ok, table_rows, table_starts, texts,
-};
-use grpc_markup::document::v1 as doc;
-use grpc_markup::document_fold::integrity_errors;
+use common::latex::{body, captions, paragraphs, rows};
+use common::{blocks_labelled, client, images, options, parse_ok, texts};
 use grpc_markup::proto::v1 as pb;
-
-/// The events of one LaTeX body, the folded Document among them.
-async fn body(latex: &str) -> Vec<pb::ParseMarkupResponse> {
-    let client = client().await;
-    let source =
-        format!("\\documentclass{{article}}\n\\begin{{document}}\n{latex}\n\\end{{document}}\n");
-    let options = pb::ParseOptions {
-        emit_document: true,
-        ..options(pb::MarkupFormat::Latex)
-    };
-    let events = parse_ok(&client, &source, options).await;
-    let folded = document(&events).expect("the fold was requested");
-    assert_eq!(integrity_errors(folded), Vec::<String>::new());
-    events
-}
-
-fn paragraphs(events: &[pb::ParseMarkupResponse]) -> Vec<String> {
-    texts(&blocks_labelled(events, pb::BlockLabel::Paragraph))
-}
-
-/// Each row as `(column, column span, row span, text)` cells.
-fn cells(events: &[pb::ParseMarkupResponse]) -> Vec<Vec<(u32, u32, u32, String)>> {
-    table_rows(events)
-        .iter()
-        .map(|row| {
-            row.cells
-                .iter()
-                .map(|cell| {
-                    (
-                        cell.column_index,
-                        cell.column_span,
-                        cell.row_span,
-                        cell.text.clone(),
-                    )
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn rows(events: &[pb::ParseMarkupResponse]) -> Vec<Vec<String>> {
-    cells(events)
-        .into_iter()
-        .map(|row| row.into_iter().map(|(.., text)| text).collect())
-        .collect()
-}
-
-fn text_at<'d>(folded: &'d doc::Document, reference: &str) -> &'d str {
-    let index: usize = reference
-        .strip_prefix("#/texts/")
-        .and_then(|index| index.parse().ok())
-        .expect("a text ref");
-    match folded.texts[index].item.as_ref() {
-        Some(doc::base_text_item::Item::Text(text)) => &text.base.as_ref().unwrap().text,
-        other => panic!("not a text item: {other:?}"),
-    }
-}
-
-/// The captions of each picture, then of each table.
-fn captions(events: &[pb::ParseMarkupResponse]) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
-    let folded = document(events).expect("the fold was requested");
-    let resolve = |refs: &[doc::RefItem]| {
-        refs.iter()
-            .map(|caption| text_at(folded, &caption.r#ref).to_owned())
-            .collect::<Vec<_>>()
-    };
-    (
-        folded
-            .pictures
-            .iter()
-            .map(|picture| resolve(&picture.captions))
-            .collect(),
-        folded
-            .tables
-            .iter()
-            .map(|table| resolve(&table.captions))
-            .collect(),
-    )
-}
-
-// ---------------------------------------------------------------- tables
-
-#[tokio::test]
-async fn cells_under_a_multirow_keep_their_own_column() {
-    let events = body(
-        r"\begin{tabular}{c|c|cc}
-\multirow{2}{*}{\begin{tabular}[c]{@{}c@{}}No.\\ layers\end{tabular}} & \multirow{2}*{Kind} & \multicolumn{2}{c}{Score} \\
- & & low & high \\
-\multicolumn{2}{c}{\multirow{2}{*}{both}} & 1 & 2 \\
-\multicolumn{2}{c}{} & 3 & \\
-\end{tabular}",
-    )
-    .await;
-    let cell = |column, columns, rows, text: &str| (column, columns, rows, text.to_owned());
-    assert_eq!(
-        cells(&events),
-        [
-            vec![
-                cell(0, 1, 2, "No. layers"),
-                cell(1, 1, 2, "Kind"),
-                cell(2, 2, 1, "Score")
-            ],
-            vec![cell(2, 1, 1, "low"), cell(3, 1, 1, "high")],
-            vec![
-                cell(0, 2, 2, "both"),
-                cell(2, 1, 1, "1"),
-                cell(3, 1, 1, "2")
-            ],
-            vec![cell(2, 1, 1, "3"), cell(3, 1, 1, "")],
-        ]
-    );
-    let data = document(&events).unwrap().tables[0].data.clone().unwrap();
-    assert_eq!((data.num_rows, data.num_cols), (4, 4));
-}
-
-#[tokio::test]
-async fn a_multirow_that_states_too_many_rows_ends_at_the_next_text() {
-    let events = body(
-        r"\begin{tabular}{ll}
-\multirow{3}{*}{first} & 1 \\
- & 2 \\
-\multirow{9}{*}{second} & 3 \\
- & 4 \\
-\end{tabular}",
-    )
-    .await;
-    let cell = |column, rows, text: &str| (column, 1, rows, text.to_owned());
-    assert_eq!(
-        cells(&events),
-        [
-            vec![cell(0, 2, "first"), cell(1, 1, "1")],
-            vec![cell(1, 1, "2")],
-            vec![cell(0, 9, "second"), cell(1, 1, "3")],
-            vec![cell(1, 1, "4")],
-        ]
-    );
-    let data = document(&events).unwrap().tables[0].data.clone().unwrap();
-    assert_eq!((data.num_rows, data.num_cols), (4, 2));
-}
-
-#[tokio::test]
-async fn a_huge_span_costs_no_memory_and_no_time() {
-    let row = "\\multicolumn{4000000000}{c}{\\multirow{4000000000}{*}{x}} & & \\\\\n";
-    let events = body(&format!(
-        "\\begin{{tabular}}{{c}}\n{}\\end{{tabular}}",
-        row.repeat(200)
-    ))
-    .await;
-    assert_eq!(table_rows(&events).len(), 200);
-}
-
-#[tokio::test]
-async fn row_ends_drop_their_extra_space_and_keep_a_bracket_that_is_text() {
-    let events = body(
-        r"\begin{tabular}{ll}
-A & B \\[2pt]
-C & D \\*[-0.5\baselineskip]
-[x] & E \tabularnewline
-F & \\ [y] & G \\ & \\
-H & I
-\end{tabular}",
-    )
-    .await;
-    assert_eq!(
-        rows(&events),
-        [
-            vec!["A", "B"],
-            vec!["C", "D"],
-            vec!["[x]", "E"],
-            vec!["F", ""],
-            vec!["[y]", "G"],
-            vec!["", ""],
-            vec!["H", "I"],
-        ]
-    );
-}
-
-#[tokio::test]
-async fn every_tabular_environment_is_a_table() {
-    for (open, name) in [
-        (r"\begin{tabularx}{\textwidth}[t]{lX}", "tabularx"),
-        (r"\begin{tabulary}{10cm}{LR}", "tabulary"),
-        (r"\begin{longtable}[c]{lr}", "longtable"),
-        (r"\begin{supertabular}{lr}", "supertabular"),
-        (r"\begin{xltabular}[c]{\linewidth}{lX}", "xltabular"),
-    ] {
-        let events = body(&format!(
-            "{open}\n\\caption[Short]{{All parts}}\\label{{tab:x}}\\\\\n\\hline\nA & B \\\\\n\
-             \\endfirsthead\n\\endhead\n1 & 2 \\\\\n\\end{{{name}}}"
-        ))
-        .await;
-        assert_eq!(rows(&events), [vec!["A", "B"], vec!["1", "2"]], "{name}");
-        let start = table_starts(&events)[0];
-        assert_eq!(start.caption.as_deref(), Some("All parts"), "{name}");
-        assert_eq!(start.anchor_id.as_deref(), Some("tab:x"), "{name}");
-        assert_eq!(paragraphs(&events), Vec::<String>::new(), "{name}");
-    }
-}
-
-#[tokio::test]
-async fn a_macro_that_holds_a_whole_row_makes_its_cells() {
-    let client = client().await;
-    let events = parse_ok(
-        &client,
-        "\\newcommand{\\head}{Name & Size \\\\ \\hline}\n\\begin{document}\n\
-         \\begin{tabular}{ll}\\head a & 1 \\\\ \\end{tabular}\n\\end{document}\n",
-        options(pb::MarkupFormat::Latex),
-    )
-    .await;
-    assert_eq!(rows(&events), [vec!["Name", "Size"], vec!["a", "1"]]);
-}
-
-#[tokio::test]
-async fn an_alignment_tab_outside_a_table_is_a_break_and_not_text() {
-    let events = body("\\begin{gridlike}{lr}\nleft & right\n\\end{gridlike}\n\nAT\\&T").await;
-    assert_eq!(paragraphs(&events), ["lr left right", "AT&T"]);
-}
-
-// -------------------------------------------------------------- captions
-
-#[tokio::test]
-async fn a_table_owns_its_caption_on_either_side_of_the_body() {
-    let events = body(
-        r"\begin{table}
-\begin{tabular}{l}A\end{tabular}
-\caption{After the body}
-\end{table}
-\begin{table}
-\caption{\label{tab:b}Before the body}
-\resizebox{\textwidth}{!}{\begin{tabular}{l}B\end{tabular}}
-\end{table}
-\begin{figure}
-\caption{Of the picture}
-\includegraphics{a.png}
-\end{figure}
-\begin{figure}
-\caption{Of the next picture}
-\includegraphics{b.png}
-\end{figure}",
-    )
-    .await;
-    let (pictures, tables) = captions(&events);
-    assert_eq!(tables, [["After the body"], ["Before the body"]]);
-    assert_eq!(pictures, [["Of the picture"], ["Of the next picture"]]);
-    assert_eq!(
-        table_starts(&events)[1].anchor_id.as_deref(),
-        Some("tab:b"),
-        "a label inside the caption names the float"
-    );
-    assert_eq!(paragraphs(&events), Vec::<String>::new());
-}
-
-#[tokio::test]
-async fn sub_captions_stay_with_their_part_and_the_caption_with_the_first() {
-    let events = body(
-        r"\begin{figure}
-\begin{subfigure}[b]{0.4\textwidth}
-\includegraphics{a.png}
-\caption{Part one}\label{fig:a}
-\end{subfigure}
-\begin{subfigure}{0.4\textwidth}
-\includegraphics{b.png}
-\caption{Part two}
-\end{subfigure}
-\caption{Both parts}
-\label{fig:both}
-\end{figure}
-\begin{figure*}
-\subfloat[Left\label{fig:l}]{\includegraphics{l.png}}
-\subfigure[Right]{\includegraphics{r.png}}
-\subcaptionbox{Boxed}{\includegraphics{x.png}}
-\caption{Three parts}
-\end{figure*}
-\includegraphics{alone.png}",
-    )
-    .await;
-    let (pictures, _) = captions(&events);
-    assert_eq!(
-        pictures,
-        [
-            vec!["Part one", "Both parts"],
-            vec!["Part two"],
-            vec!["Left", "Three parts"],
-            vec!["Right"],
-            vec!["Boxed"],
-            vec![],
-        ]
-    );
-    let pictures = images(&events);
-    assert_eq!(pictures[0].anchor_id.as_deref(), Some("fig:a"));
-    assert_eq!(pictures[2].anchor_id.as_deref(), Some("fig:l"));
-    let both = blocks_labelled(&events, pb::BlockLabel::Caption)
-        .into_iter()
-        .find(|caption| caption.text == "Both parts")
-        .expect("the caption of the figure");
-    assert_eq!(
-        both.anchor_id.as_deref(),
-        Some("fig:both"),
-        "the picture has the label of its part, so the figure's goes on its caption"
-    );
-    assert_eq!(paragraphs(&events), Vec::<String>::new());
-}
-
-#[tokio::test]
-async fn the_caption_of_a_float_without_a_picture_stays_out_of_the_next_one() {
-    let events = body(
-        r"\begin{figure}
-\input{drawing}
-\caption{Drawn elsewhere}
-\end{figure}
-\begin{figure}
-\includegraphics{b.png}
-\end{figure}",
-    )
-    .await;
-    assert_eq!(captions(&events).0, [Vec::<String>::new()]);
-    assert_eq!(
-        texts(&blocks_labelled(&events, pb::BlockLabel::Caption)),
-        ["Drawn elsewhere"]
-    );
-}
-
-#[tokio::test]
-async fn captionof_names_its_kind_and_does_not_print_it() {
-    let events = body(
-        r"\begin{wrapfigure}{r}{0.3\textwidth}
-\begin{tabular}{l}A\end{tabular}
-\captionof{table}{\small \textbf{The model.}}
-\end{wrapfigure}
-\begin{center}
-\includegraphics{c.png}
-\captionof*{figure}{The picture}
-\end{center}",
-    )
-    .await;
-    let (pictures, tables) = captions(&events);
-    assert_eq!(tables, [["The model."]]);
-    assert_eq!(pictures, [["The picture"]]);
-    assert_eq!(paragraphs(&events), Vec::<String>::new());
-}
 
 // ------------------------------------------------------ layout arguments
 
@@ -385,6 +42,48 @@ async fn what_iffalse_switches_off_is_not_text() {
     )
     .await;
     assert_eq!(paragraphs(&events), ["On. Else.", "Kept."]);
+}
+
+#[tokio::test]
+async fn a_test_that_takes_arguments_does_not_open_a_conditional() {
+    for off in [
+        r"\ifthenelse{x}{y}{z}",
+        r"\ifdef{\x}{y}{z}",
+        r"\ifdef\x{y}{z}",
+        r"\ifstrequal{a}{b}{c}{d}",
+        r"\ifmine{a}{b}",
+        r"$a \iff b$",
+        r"\ifCLASSINFOpdf in \else out \fi",
+        r"\ifdefined\x in \fi \ifnum1<2 in \fi \ifx\a\b in\fi",
+        "it % \\fi\n",
+    ] {
+        let events = body(&format!(r"On. \iffalse {off} off \fi Kept.")).await;
+        assert_eq!(paragraphs(&events), ["On. Kept."], "{off}");
+    }
+    // `\newif` says that a name is a conditional, a group behind it or not.
+    let events = body(r"\newif\ifdraft On. \iffalse \ifdraft{\bf a}\fi off \fi Kept.").await;
+    assert_eq!(paragraphs(&events), ["On. Kept."]);
+    // A name that is none after all costs what is off, not the document.
+    let events = body(r"On. \iffalse \ifodd off \fi Kept.").await;
+    assert_eq!(paragraphs(&events), ["On. Kept."]);
+}
+
+#[tokio::test]
+async fn code_that_shows_a_delimiter_macro_is_left_as_written() {
+    let client = client().await;
+    let events = parse_ok(
+        &client,
+        "\\newcommand{\\be}{\\begin{equation}}\\newcommand{\\ee}{\\end{equation}}\n\\begin{document}\n\
+         Write \\verb|\\be| and \\verb*+\\ee+ or \\lstinline[language=TeX]{\\be} here.\n\
+         \\be x \\ee\n\\end{document}\n",
+        options(pb::MarkupFormat::Latex),
+    )
+    .await;
+    assert_eq!(paragraphs(&events), ["Write \\be and \\ee or \\be here."]);
+    assert_eq!(
+        texts(&blocks_labelled(&events, pb::BlockLabel::Formula)),
+        ["\\begin{equation} x \\end{equation}"]
+    );
 }
 
 #[tokio::test]

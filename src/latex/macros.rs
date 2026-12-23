@@ -369,13 +369,15 @@ pub(super) fn inline_delimiters(
                 rest = &rest[1 + letters..];
                 continue;
             }
-            verbatim_len(rest).unwrap_or_else(|| {
-                1 + if letters > 0 {
-                    letters
-                } else {
-                    rest[1..].chars().next().map_or(0, char::len_utf8)
-                }
-            })
+            verbatim_len(rest)
+                .or_else(|| verb_len(rest))
+                .unwrap_or_else(|| {
+                    1 + if letters > 0 {
+                        letters
+                    } else {
+                        rest[1..].chars().next().map_or(0, char::len_utf8)
+                    }
+                })
         };
         out.push_str(&rest[..copied]);
         rest = &rest[copied..];
@@ -438,6 +440,32 @@ fn verbatim_len(text: &str) -> Option<usize> {
     }
     let end = format!("\\end{{{name}}}");
     Some(text.find(&end).map_or(text.len(), |at| at + end.len()))
+}
+
+/// The length of the `\verb|..|` or `\lstinline[..]{..}` that starts at
+/// `text`, on one line.
+fn verb_len(text: &str) -> Option<usize> {
+    let (listing, after) = match text.strip_prefix("\\lstinline") {
+        Some(after) => (
+            true,
+            scan_balanced_bracket(after).map_or(after, |(_, tail)| tail),
+        ),
+        None => {
+            let after = text.strip_prefix("\\verb")?;
+            (false, after.strip_prefix('*').unwrap_or(after))
+        }
+    };
+    let open = after.chars().next()?;
+    // A longer name, such as `\verbatiminput`, or a macro of the document.
+    if open.is_ascii_alphabetic() || open.is_whitespace() {
+        return None;
+    }
+    let close = if listing && open == '{' { '}' } else { open };
+    let body = &after[open.len_utf8()..];
+    let end = body.find([close, '\n'])?;
+    body[end..]
+        .starts_with(close)
+        .then(|| text.len() - body.len() + end + close.len_utf8())
 }
 
 fn scan_def_commands(
@@ -568,6 +596,13 @@ pub(super) struct Macros {
     /// Footnotes and captions the flattener met inside text it folded into
     /// one block, waiting for the walk to emit them after that block.
     pub(super) notes: RefCell<Vec<Flattened>>,
+    /// Captions, labels and environments a float around them has read, by
+    /// the address of their list of nodes. The walk steps over them. The
+    /// float takes its own out again when it ends, before the nodes can go.
+    claims: RefCell<HashSet<usize>>,
+    /// Set while a name is flattened, in which dashes and quotes are the
+    /// characters themselves.
+    pub(super) literal: Cell<bool>,
 }
 
 /// A block the flattener met inside text and could not place inline.
@@ -628,7 +663,36 @@ impl Macros {
             unmapped: RefCell::default(),
             footnotes: Cell::new(0),
             notes: RefCell::default(),
+            claims: RefCell::default(),
+            literal: Cell::new(false),
         }
+    }
+
+    /// Mark a list of nodes as read, and return what [`Self::release`] takes.
+    pub(super) fn claim<T>(&self, list: &[T]) -> usize {
+        let address = list.as_ptr().addr();
+        self.claims.borrow_mut().insert(address);
+        address
+    }
+
+    /// True for a list of nodes a float around it has read. An empty list
+    /// has no address of its own and is never one.
+    pub(super) fn is_claimed<T>(&self, list: &[T]) -> bool {
+        !list.is_empty() && self.claims.borrow().contains(&list.as_ptr().addr())
+    }
+
+    pub(super) fn release(&self, claims: &[usize]) {
+        let mut open = self.claims.borrow_mut();
+        for claim in claims {
+            open.remove(claim);
+        }
+    }
+
+    /// Parse what a macro of the document expands to.
+    pub(super) fn parse_expansion(&self, expanded: &str) -> Vec<Node> {
+        let mut parser = Parser::with_custom(expanded, Cancel::default(), &self.defs);
+        parser.literal = self.literal.get();
+        parser.nodes(None)
     }
 
     /// The anchor of a `\footnotetext`: the number it states, or the note

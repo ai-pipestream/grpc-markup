@@ -38,7 +38,8 @@
 //!   macros (`\cellcolor`, `\rowcolor`, ...) are dropped, `\multicolumn`
 //!   carries `column_span` and `\multirow` `row_span`. `tabular*` consumes
 //!   its `{width}` (and optional `[pos]`) before the column spec. The empty
-//!   cells under a `\multirow` are not cells.
+//!   cells under a `\multirow` are not cells. A `longtable` is read as its
+//!   first page prints it.
 //! - `verbatim` / `lstlisting` / `minted` keep their body verbatim as
 //!   `BLOCK_LABEL_CODE` (a `[language=x]` option declares the language);
 //!   `tikzpicture` keeps its source as code declared `tikz`.
@@ -88,6 +89,7 @@ mod flatten;
 mod float;
 mod macros;
 mod parser;
+mod shows;
 mod table;
 #[cfg(test)]
 mod tests;

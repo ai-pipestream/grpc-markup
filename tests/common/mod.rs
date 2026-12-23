@@ -17,6 +17,8 @@
 
 #![allow(dead_code)]
 
+pub mod latex;
+
 use std::time::Duration;
 
 use grpc_markup::proto::v1 as pb;

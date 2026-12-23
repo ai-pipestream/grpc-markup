@@ -288,6 +288,9 @@ tests/html.rs                     golden mappings for the HTML fold
 tests/asciidoc.rs                 golden mappings for the AsciiDoc fold
 tests/latex.rs                    golden mappings for the LaTeX fold
 tests/latex_content.rs            what LaTeX prints is kept, what it does not is not
+tests/latex_floats.rs             captions and labels of LaTeX figures and tables
+tests/latex_macros.rs             redefined macros, labels and counters in LaTeX
+tests/latex_tables.rs             the grid, columns, head and foot of LaTeX tables
 tests/vtt.rs                      golden mappings for the WebVTT fold
 tests/json_formats.rs             golden mappings for BoxNote and Docling JSON
 tests/document.rs                 the Document fold per format, placement, integrity

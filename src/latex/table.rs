@@ -2,14 +2,87 @@
 
 //! LaTeX `tabular` column specification and row builder helpers.
 
-use crate::parse::{Cancel, Emitter, ParseError, Table};
+use crate::parse::{Emitter, ParseError, Table};
 use crate::proto::v1 as pb;
 use crate::spans::Inline;
 use crate::table_spans::{MAX_CARRIED_SPANS, MAX_COLSPAN, MAX_ROWSPAN};
 
 use super::flatten::{flatten_into, flatten_macro, flatten_nodes};
-use super::macros::Macros;
-use super::parser::{Node, Parser};
+use super::macros::{Macros, scan_balanced_brace};
+use super::parser::Node;
+use super::vocab::{BARE_IGNORED, LONGTABLE_MARKS, ignored_spec, is_table_color, is_table_rule};
+
+/// A table body cut into what the first page prints.
+///
+/// A `longtable` states the rows it repeats on every page before its own
+/// rows, each part closed by a mark. One table on the wire is one page: the
+/// first head, the rows, the last foot.
+#[derive(Default)]
+pub(super) struct TableParts<'n> {
+    spec: Option<&'n [Node]>,
+    pub(super) head: &'n [Node],
+    /// The head of later pages, when the first page has one of its own with
+    /// no row in it: the columns would go unnamed without this one.
+    pub(super) columns_only: &'n [Node],
+    pub(super) rows: &'n [Node],
+    pub(super) foot: &'n [Node],
+}
+
+impl<'n> TableParts<'n> {
+    pub(super) fn of(body: &'n [Node]) -> Self {
+        let mut parts = Self::default();
+        let mut rest = body;
+        if let Some(at) = body.iter().position(|node| !is_blank(node))
+            && let Node::Group(spec) = &body[at]
+        {
+            parts.spec = Some(spec);
+            rest = &body[at + 1..];
+        }
+        let [mut first_head, mut head, mut foot, mut last_foot] = [None; 4];
+        while let Some((at, name)) = rest.iter().enumerate().find_map(|(at, node)| match node {
+            Node::Macro { name, .. } if LONGTABLE_MARKS.contains(&name.as_str()) => {
+                Some((at, name.as_str()))
+            }
+            _ => None,
+        }) {
+            let part = Some(&rest[..at]);
+            match name {
+                "endfirsthead" => first_head = part,
+                "endhead" => head = part,
+                "endfoot" => foot = part,
+                _ => last_foot = part,
+            }
+            rest = &rest[at + 1..];
+        }
+        parts.rows = rest;
+        parts.head = first_head.or(head).unwrap_or_default();
+        if first_head.is_some_and(|first| !first.iter().any(is_in_a_row)) {
+            parts.columns_only = head.unwrap_or_default();
+        }
+        parts.foot = last_foot.or(foot).unwrap_or_default();
+        parts
+    }
+}
+
+fn is_blank(node: &Node) -> bool {
+    matches!(node, Node::Text(text) if text.trim().is_empty())
+}
+
+/// True for a node that stands in a row, unlike a caption or a rule.
+fn is_in_a_row(node: &Node) -> bool {
+    match node {
+        Node::Macro { name, .. } => {
+            !matches!(
+                name.as_str(),
+                "caption" | "captionof" | "label" | "\\" | "tabularnewline"
+            ) && !is_table_rule(name)
+                && !is_table_color(name)
+                && ignored_spec(name).is_none()
+                && !BARE_IGNORED.contains(&name.as_str())
+        }
+        _ => !is_blank(node),
+    }
+}
 
 /// Emit the `TableStart`, `TableRow`, and `TableEnd` events of one table.
 /// `table` carries what the float around it knows: caption and anchor.
@@ -17,24 +90,27 @@ pub(super) fn emit_tabular(
     emitter: &mut Emitter<'_>,
     macros: &Macros,
     mut table: Table,
-    body: &[Node],
+    parts: &TableParts<'_>,
 ) -> Result<(), ParseError> {
-    let cells_start = body
-        .iter()
-        .position(|node| !matches!(node, Node::Text(text) if text.trim().is_empty()))
-        .map_or(0, |first| match body.get(first) {
-            Some(Node::Group(spec)) => {
-                table.columns = column_specs(spec);
-                first + 1
-            }
-            _ => first,
-        });
+    table.columns = parts.spec.map(column_specs).unwrap_or_default();
     emitter.table_start(table)?;
     let mut grid = GridBuilder::default();
-    read_rows(macros, &mut grid, &body[cells_start..]);
-    grid.end_row();
-    for cells in grid.rows {
-        emitter.table_row(false, cells)?;
+    for head in [parts.head, parts.columns_only] {
+        read_rows(macros, &mut grid, head);
+        grid.end_row(false);
+    }
+    let head_rows = grid.rows.len();
+    for rows in [parts.rows, parts.foot] {
+        read_rows(macros, &mut grid, rows);
+        grid.end_row(false);
+    }
+    // A row without cells of its own is said by the index it takes, and the
+    // ones that end the table by the spans that reach them.
+    for (row, cells) in grid.finish().into_iter().enumerate() {
+        if !cells.is_empty() {
+            let index = u32::try_from(row).unwrap_or(u32::MAX);
+            emitter.table_row_at(index, row < head_rows, cells)?;
+        }
     }
     emitter.table_end()
 }
@@ -51,17 +127,17 @@ fn read_rows(macros: &Macros, grid: &mut GridBuilder, nodes: &[Node]) {
                 opt2,
                 args,
                 raw_args,
+                ..
             } => match name.as_str() {
                 _ if macros.overrides(name) => {
                     // The definition may hold tabs and row ends.
                     if let Some(expanded) = macros.enter_expansion(name, raw_args) {
-                        let inner = Parser::with_custom(&expanded, Cancel::default(), &macros.defs)
-                            .nodes(None);
+                        let inner = macros.parse_expansion(&expanded);
                         read_rows(macros, grid, &inner);
                         macros.exit_expansion(name);
                     }
                 }
-                "\\" | "tabularnewline" => grid.end_row(),
+                "\\" | "tabularnewline" => grid.end_row(true),
                 "multicolumn" | "multirow" => grid.apply_span(name, args, macros),
                 _ => flatten_macro(
                     name,
@@ -83,61 +159,91 @@ fn read_rows(macros: &Macros, grid: &mut GridBuilder, nodes: &[Node]) {
 
 /// The column geometry a `tabular` preamble declares, one entry per
 /// column. Rules (`|`), spacing (`@{...}`) and cell decorators (`>{...}`)
-/// are not columns and are skipped.
+/// are not columns and are skipped. Every letter is a column: besides those
+/// of the kernel, packages (`X`, `L`, `S`) and documents define their own.
 pub(super) fn column_specs(spec: &[Node]) -> Vec<pb::ColumnSpec> {
-    let text = spec_text(spec);
     let mut columns = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let align = match c {
-            'l' => pb::Alignment::Left,
-            'c' => pb::Alignment::Center,
-            'r' => pb::Alignment::Right,
-            'p' | 'm' | 'b' => pb::Alignment::Justify,
-            '@' | '>' | '<' | '!' => {
-                braced(&mut chars);
-                continue;
-            }
-            _ => continue,
-        };
-        let width = matches!(c, 'p' | 'm' | 'b')
-            .then(|| braced(&mut chars))
-            .flatten();
-        columns.push(pb::ColumnSpec {
-            align: align as i32,
-            valign: match c {
-                'm' => pb::Alignment::Middle as i32,
-                'b' => pb::Alignment::Bottom as i32,
-                'p' => pb::Alignment::Top as i32,
-                _ => pb::Alignment::Unspecified as i32,
-            },
-            width,
-        });
-    }
+    read_columns(&spec_text(spec), &mut columns);
     columns
 }
 
-fn braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
-    if chars.peek() != Some(&'{') {
-        return None;
-    }
-    chars.next();
-    let mut depth = 1usize;
-    let mut out = String::new();
-    for c in chars.by_ref() {
+/// The most columns a `*{n}{...}` may repeat a table to.
+const MAX_REPEATED_COLUMNS: usize = MAX_COLSPAN as usize;
+
+fn read_columns(mut text: &str, columns: &mut Vec<pb::ColumnSpec>) {
+    while let Some(c) = text.chars().next() {
+        text = &text[c.len_utf8()..];
         match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
+            '@' | '>' | '<' | '!' => {
+                next_group(&mut text);
             }
+            '*' => {
+                let count = next_group(&mut text).and_then(|n| n.trim().parse::<usize>().ok());
+                let mut once = Vec::new();
+                read_columns(next_group(&mut text).unwrap_or_default(), &mut once);
+                let room = MAX_REPEATED_COLUMNS.saturating_sub(columns.len());
+                let wanted = count.unwrap_or(1).saturating_mul(once.len());
+                let kept = wanted.min(room.max(once.len()));
+                columns.extend(once.iter().cycle().take(kept).cloned());
+            }
+            // An option (`S[table-format=2.1]`) or a length macro.
+            '[' => text = text.split_once(']').map_or("", |(_, tail)| tail),
+            '\\' => {
+                let letters = text.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+                text = letters;
+            }
+            c if c.is_ascii_alphabetic() => columns.push(column(c, &mut text)),
             _ => {}
         }
-        out.push(c);
     }
-    Some(out).filter(|text| !text.is_empty())
+}
+
+/// The column a letter declares, with the groups behind it.
+fn column(letter: char, text: &mut &str) -> pb::ColumnSpec {
+    let mut letter = letter;
+    let width = match letter {
+        'p' | 'm' | 'b' => next_group(text),
+        // `w{c}{2cm}`: the alignment, then the width.
+        'w' | 'W' => {
+            let align = next_group(text).and_then(|align| align.trim().chars().next());
+            letter = align.unwrap_or(letter);
+            next_group(text)
+        }
+        // `D{.}{,}{2}`: separators and digits.
+        'D' => {
+            while next_group(text).is_some() {}
+            None
+        }
+        _ => {
+            let width = next_group(text);
+            while next_group(text).is_some() {}
+            width
+        }
+    };
+    let align = match letter {
+        'l' | 'L' => pb::Alignment::Left,
+        'c' | 'C' => pb::Alignment::Center,
+        'r' | 'R' => pb::Alignment::Right,
+        'p' | 'm' | 'b' | 'X' | 'J' => pb::Alignment::Justify,
+        _ => pb::Alignment::Unspecified,
+    };
+    pb::ColumnSpec {
+        align: align as i32,
+        valign: match letter {
+            'm' => pb::Alignment::Middle as i32,
+            'b' => pb::Alignment::Bottom as i32,
+            'p' => pb::Alignment::Top as i32,
+            _ => pb::Alignment::Unspecified as i32,
+        },
+        width: width.filter(|width| !width.is_empty()).map(str::to_owned),
+    }
+}
+
+/// Take the `{...}` at the start of `text`, blanks before it aside.
+fn next_group<'t>(text: &mut &'t str) -> Option<&'t str> {
+    let (inner, tail) = scan_balanced_brace(text.trim_start())?;
+    *text = tail;
+    Some(inner)
 }
 
 fn spec_text(nodes: &[Node]) -> String {
@@ -154,7 +260,13 @@ fn spec_text(nodes: &[Node]) -> String {
                 out.push('\\');
                 out.push_str(name);
             }
-            _ => {}
+            // `>{$}c<{$}` reads as a formula from one group to the next.
+            Node::Math { text, .. } => {
+                out.push('$');
+                out.push_str(text);
+                out.push('$');
+            }
+            Node::Tab | Node::Environment { .. } => {}
         }
     }
     out
@@ -276,18 +388,33 @@ impl GridBuilder {
     }
 
     /// End the row. What follows the last row end is rules and blanks, not
-    /// one more row.
-    fn end_row(&mut self) {
+    /// one more row. A row end with nothing before it is a row only where a
+    /// cell above reaches it.
+    fn end_row(&mut self, written: bool) {
         if !self.cell.is_empty() || self.ended > 0 || self.spans != (0, 0) {
             self.finish_cell();
         }
+        let covered = self.ended > 0 || (written && self.is_covered(0, 1));
         self.column = 0;
         self.ended = 0;
-        if self.cells.is_empty() {
+        if self.cells.is_empty() && !covered {
             return;
         }
         self.rows.push(std::mem::take(&mut self.cells));
         let row = self.rows.len();
         self.lanes.retain(|lane| lane.until > row);
+    }
+
+    /// The rows of the table. No span leaves it.
+    fn finish(self) -> Vec<Vec<pb::TableCell>> {
+        let mut rows = self.rows;
+        let count = rows.len();
+        for (row, cells) in rows.iter_mut().enumerate() {
+            let left = u32::try_from(count - row).unwrap_or(u32::MAX);
+            for cell in cells {
+                cell.row_span = cell.row_span.min(left);
+            }
+        }
+        rows
     }
 }
