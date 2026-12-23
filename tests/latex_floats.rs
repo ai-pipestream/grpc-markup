@@ -383,6 +383,14 @@ async fn each_of_several_captions_goes_to_the_picture_it_stands_at() {
 \begin{minipage}{3cm}\includegraphics{b}\end{minipage}\begin{minipage}{3cm}\caption{F2}\label{f2}\end{minipage}",
             "beside",
         ),
+        (
+            r"\caption{F1}\label{f1}\includegraphics{a}\includegraphics{b}\caption{F2}\label{f2}",
+            "outside",
+        ),
+        (
+            r"\includegraphics{a}\caption{F1}\label{f1}\caption{F2}\label{f2}\includegraphics{b}",
+            "between",
+        ),
     ] {
         for float in ["figure", "center"] {
             if float == "center" && name == "beside" {
@@ -476,4 +484,23 @@ async fn a_figure_that_lays_its_pictures_out_in_a_table_captions_the_table() {
         Some("fig:both")
     );
     assert_eq!(anchors(&events), (vec!["fig:c"], vec![""]));
+}
+
+#[tokio::test]
+async fn a_captionof_another_type_leaves_the_picture_to_its_caption() {
+    let events = body(
+        r"\begin{figure}\captionof{listing}{Code}\label{code}
+\includegraphics{a}\caption{Shown}\label{fig}\end{figure}
+\begin{table}\begin{tabular}{l}A\end{tabular}\captionof{algorithm}{Steps}\label{tab}\end{table}",
+    )
+    .await;
+    let (pictures, tables) = captions(&events);
+    assert_eq!(pictures, [["Shown"]]);
+    assert_eq!(tables, [Vec::<String>::new()]);
+    assert_eq!(anchors(&events), (vec!["fig"], vec!["", "code", "tab"]));
+    assert_eq!(
+        roles(&events),
+        [("", "Shown"), ("listing", "Code"), ("algorithm", "Steps")]
+            .map(|(role, text)| (role.to_owned(), text.to_owned()))
+    );
 }

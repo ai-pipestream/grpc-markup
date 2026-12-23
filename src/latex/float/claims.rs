@@ -46,9 +46,14 @@ struct Queue {
 ///
 /// A float can show several pictures, each with a caption, all of them above
 /// their picture or all below. What stands first tells which, and a new
-/// group begins where that order starts over.
+/// group begins where that order starts over. Where there are as many
+/// captions as pictures, they go together in order, wherever they stand.
 #[derive(Default)]
 struct Pace {
+    /// Each item is a group of its own.
+    paired: bool,
+    /// How many items came before, when they are paired.
+    items: usize,
     group: usize,
     captions_first: Option<bool>,
     /// What came last: a caption, or else an item.
@@ -67,6 +72,10 @@ impl Pace {
 
     /// Pass a picture or a table, and return its group.
     fn item(&mut self) -> usize {
+        if self.paired {
+            self.items += 1;
+            return self.items - 1;
+        }
         if !*self.captions_first.get_or_insert(false) && self.after_caption == Some(true) {
             self.group += 1;
         }
@@ -79,6 +88,22 @@ impl Queue {
     /// Number the captions by the groups `tokens` make. Captions behind the
     /// last item belong to it, whatever the order before was.
     fn new(kind: FloatKind, tokens: &[Token], mut captions: VecDeque<Caption>) -> Self {
+        let items = tokens
+            .iter()
+            .filter(|token| matches!(token, Token::Item(shown) if *shown == kind))
+            .count();
+        if items == captions.len() {
+            for (group, caption) in captions.iter_mut().enumerate() {
+                caption.group = group;
+            }
+            return Self {
+                captions,
+                pace: Pace {
+                    paired: true,
+                    ..Pace::default()
+                },
+            };
+        }
         let mut pace = Pace::default();
         let mut next = captions.iter_mut().peekable();
         for token in tokens {
@@ -136,8 +161,12 @@ impl Float {
             (false, true) => Target::Kind(kind.other()),
             (false, false) => Target::Any,
         };
-        let has_figure = lifted.captions.iter().any(|c| c.kind == FloatKind::Figure);
-        let has_table = lifted.captions.iter().any(|c| c.kind == FloatKind::Table);
+        let captions_of = |kind| {
+            let mut captions = lifted.captions.iter();
+            captions.any(|caption| caption.kind == kind && caption.role.is_none())
+        };
+        let has_figure = captions_of(FloatKind::Figure);
+        let has_table = captions_of(FloatKind::Table);
         let named = |kind: FloatKind| match target(kind) {
             // The other kind has a caption of its own.
             Target::Kind(shown) if shown != kind && has_figure && has_table => Target::Nothing,
@@ -152,6 +181,10 @@ impl Float {
             .map(|kind| kind.map_or(Target::Nothing, named))
             .collect();
         for caption in std::mem::take(&mut lifted.captions) {
+            if caption.role.is_some() {
+                others.push(caption);
+                continue;
+            }
             match named(caption.kind) {
                 Target::Kind(FloatKind::Figure) => figures.push_back(caption),
                 Target::Kind(FloatKind::Table) => tables.push_back(caption),
@@ -187,7 +220,12 @@ impl Float {
     /// The captions the next item of `kind` takes.
     pub(super) fn claim(&mut self, kind: FloatKind) -> Vec<Caption> {
         if self.target == Target::Any {
-            std::mem::take(&mut self.others)
+            let others = std::mem::take(&mut self.others);
+            let (left, claimed) = others
+                .into_iter()
+                .partition(|caption| caption.role.is_some());
+            self.others = left;
+            claimed
         } else {
             self.queue(kind).claim()
         }

@@ -718,6 +718,12 @@ fn latex_that_is_read_ahead_is_read_once() {
             format!("{}{}", "\\newtheorem{".repeat(60_000), "}".repeat(60_000)),
             "theorem names",
         ),
+        ("\\newcolumntype{X}{".repeat(60_000), "column types"),
+        (
+            "\\newcolumntype{X}[%".repeat(60_000),
+            "column type arguments",
+        ),
+        ("\\newtheorem{x}[%".repeat(60_000), "theorem counters"),
         (format!("{delimiter}{signs}"), "verb"),
         (
             format!(

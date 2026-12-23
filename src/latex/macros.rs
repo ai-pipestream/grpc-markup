@@ -125,8 +125,8 @@ pub(super) fn scan_balanced_bracket(rest: &str) -> Option<(&str, &str)> {
             }
             '%' if backslashes.is_multiple_of(2) => {
                 backslashes = 0;
-                while let Some(&(_, next)) = chars.peek() {
-                    if next == '\n' {
+                while let Some(&(at, next)) = chars.peek() {
+                    if next == '\n' || at >= MAX_OPT_BYTES {
                         break;
                     }
                     chars.next();

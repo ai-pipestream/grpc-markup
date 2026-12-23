@@ -36,6 +36,9 @@ struct Caption {
     /// The kind it states, as `\captionof` does, or that of its float.
     kind: FloatKind,
     stated: bool,
+    /// What it states when that is neither a figure nor a table, such as
+    /// `listing`. Nothing the float shows takes it.
+    role: Option<String>,
     /// The label inside it or right behind it.
     label: Option<String>,
     /// Its place among the captions of the float.
@@ -144,8 +147,14 @@ impl Walk<'_, '_> {
         result?;
         let (captions, mut label) = float.finish();
         for caption in captions {
-            let role = caption.kind.name();
-            self.emit_caption(caption, role, &mut label)?;
+            match caption.role.clone() {
+                // The label of the float is not that of a listing in it.
+                Some(role) => self.emit_caption(caption, &role, &mut None)?,
+                None => {
+                    let role = caption.kind.name();
+                    self.emit_caption(caption, role, &mut label)?;
+                }
+            }
         }
         Ok(())
     }
@@ -315,11 +324,12 @@ impl Lifted {
         self.claims.push(macros.claim(list));
     }
 
-    /// Read one caption, and return its kind when it prints something.
+    /// Read one caption, and return its kind when it prints something and is
+    /// that of a figure or a table. `stated` is the type a `\captionof` names.
     fn caption(
         &mut self,
         nodes: &[Node],
-        stated: Option<FloatKind>,
+        stated: Option<&str>,
         macros: &Macros,
     ) -> Option<FloatKind> {
         // Notes of earlier text stay in front of the ones met here.
@@ -334,7 +344,13 @@ impl Lifted {
             return None;
         }
         let order = self.captions.len();
-        let kind = stated.unwrap_or(self.kind);
+        let stated = stated.filter(|name| !name.is_empty());
+        let (kind, role) = match stated {
+            Some("figure") => (FloatKind::Figure, None),
+            Some("table") => (FloatKind::Table, None),
+            other => (self.kind, other.map(str::to_owned)),
+        };
+        let step = role.is_none().then_some(kind);
         self.tokens.push(Token::Caption(order));
         self.captions.push(Caption {
             text,
@@ -342,11 +358,12 @@ impl Lifted {
             notes,
             kind,
             stated: stated.is_some(),
+            role,
             label,
             order,
             group: 0,
         });
-        Some(kind)
+        step
     }
 
     /// Keep `key` for the caption right before it, else for the float.
@@ -386,18 +403,11 @@ fn lift(nodes: &[Node], macros: &Macros, lifted: &mut Lifted) {
                     && !args.is_empty()
                     && !macros.is_claimed(args) =>
             {
-                let stated = if name == "captionof" && args.len() > 1 {
-                    match flatten_nodes(&args[0], macros).as_str() {
-                        "table" => Some(FloatKind::Table),
-                        "figure" => Some(FloatKind::Figure),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let stated = (name == "captionof" && args.len() > 1)
+                    .then(|| flatten_nodes(&args[0], macros));
                 lifted.claim(args, macros);
                 if let Some(text) = args.last() {
-                    let step = lifted.caption(text, stated, macros);
+                    let step = lifted.caption(text, stated.as_deref(), macros);
                     lifted.steps.push(step);
                 }
             }

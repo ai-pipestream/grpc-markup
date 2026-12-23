@@ -53,10 +53,12 @@
 //!   pointing at the anchor its body carries.
 //! - A `\label` anchors the block it follows (a heading, a caption) or the
 //!   paragraph it sits inside. Inside a `figure` or `table` float it
-//!   anchors the float itself: the picture or the table, never the caption
-//!   that sits beside it, because that is what a `\ref` to a figure means.
-//! - A `\caption` goes to the first picture or table of its float, and the
-//!   caption of a sub-figure to its own picture (see `float.rs`).
+//!   anchors the float itself: the picture or the table, because that is
+//!   what a `\ref` to a figure means. A caption keeps a label only when its
+//!   picture has another.
+//! - A `\caption` goes to the first picture or table of its float, each of
+//!   several to the one it stands at, and the caption of a sub-figure to its
+//!   own picture (see `float.rs`).
 //! - `quote` / `quotation` / `verse` paragraphs are `BLOCK_LABEL_QUOTE`;
 //!   `abstract` opens a level-1 `Abstract` header with `role: "abstract"`;
 //!   theorem environments and `proof` lead with a formatted paragraph

@@ -512,6 +512,7 @@ pub(super) const IGNORED_SPECS: &[(&str, &str)] = &[
     ("refstepcounter", "{"),
     ("usecounter", "{"),
     ("newif", "c"),
+    ("newcolumntype", "{[{"),
     ("let", "c=c"),
     ("newsavebox", "c"),
     ("sbox", "c{"),

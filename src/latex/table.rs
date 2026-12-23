@@ -213,8 +213,11 @@ pub(super) fn collect_column_types(text: &str) -> ColumnTypes {
         let after = &mut skip_ws_and_comments(after);
         let mut letters = name.trim().chars();
         if let (Some(letter), None) = (letters.next(), letters.next())
-            && let Some(preamble) = next_group(after)
+            && after.starts_with('{')
         {
+            let Some(preamble) = next_group(after) else {
+                break;
+            };
             types.insert(letter, (count, strip_latex_comments(preamble)));
             rest = after;
         }
