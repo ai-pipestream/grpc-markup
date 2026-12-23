@@ -2,18 +2,32 @@
 
 //! Tolerant recursive-descent LaTeX parser.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 #[cfg(test)]
 use std::sync::OnceLock;
 
 use crate::parse::{Cancel, ParseError};
 
-use super::macros::{CustomMacro, MAX_OPT_BYTES};
+use super::macros::CustomMacro;
+use super::shows::Shows;
 use super::vocab::{
-    GREEDY_IGNORED, HEADINGS, MATH_ENVS, TAB_STOPS, VERBATIM_ENVS, accent_named, citation_kind,
-    is_table_rule, is_text_wrapper, layout_env_spec, symbol,
+    ASSIGNED, BOX_SPECS, CITATIONS, HEADINGS, IGNORED_SPECS, LITERAL_ARGS, MATH_ENVS, SUB_FLOATS,
+    TAB_STOPS, TABULAR_ENVS, VERBATIM_ENVS, accent_named, front_matter_role, is_picture,
+    is_text_wrapper, layout_env_spec, symbol, takes_a_name,
 };
 use super::{CANCEL_STRIDE, MAX_ENV_NAME, MAX_NESTING};
+
+mod args;
+mod code;
+mod conditionals;
+
+pub(super) use code::CODE_WITH_COMMANDS;
+use code::Code;
+
+/// The characters [`Parser::nodes`] does not read as plain text. All are
+/// ASCII, so the text between two of them is whole characters.
+const READ_APART: &[u8] = b"%{}$\\~&-`'";
 
 #[cfg(test)]
 static EMPTY_CUSTOM_MACROS: OnceLock<HashMap<String, CustomMacro>> = OnceLock::new();
@@ -23,36 +37,47 @@ fn empty_custom_macros() -> &'static HashMap<String, CustomMacro> {
     EMPTY_CUSTOM_MACROS.get_or_init(HashMap::new)
 }
 
-/// One parsed LaTeX node.
+/// One parsed LaTeX node. Options are boxed because most nodes have none and
+/// lists of nodes are moved as they grow, so their size is felt.
 #[derive(Debug, Clone)]
 pub(super) enum Node {
     /// A character run, comments stripped.
     Text(String),
+    /// A character run with alignment tabs: each `&` is a cell boundary in
+    /// a table and text elsewhere, since a macro or an environment this
+    /// reader does not know may hold an address or code. One node for the
+    /// run keeps large tables small.
+    Cells(String),
     /// A `{...}` group.
     Group(Vec<Node>),
     /// A control sequence with parsed or raw-captured arguments.
     Macro {
         name: String,
-        opt: Option<String>,
-        opt2: Option<String>,
+        opt: Option<Box<str>>,
+        opt2: Option<Box<str>>,
         args: Vec<Vec<Node>>,
         raw_args: Vec<String>,
+        /// What the call and its arguments hold.
+        shows: Shows,
     },
     /// A `\begin{name}[opt]{arg}...\end{name}` environment. `raw` carries
     /// the body verbatim for math, verbatim, and tikz; `body` carries the
     /// parsed nodes for all other environments.
     Environment {
         name: String,
-        opt: Option<String>,
-        arg: Option<String>,
+        opt: Option<Box<str>>,
+        arg: Option<Box<str>>,
         raw: String,
         body: Vec<Node>,
+        /// What the environment and its body hold.
+        shows: Shows,
     },
     /// `$..$`, `$$..$$`, `\[..\]` or `\(..\)`, body verbatim.
     Math { display: bool, text: String },
 }
 
 /// How many arguments a macro consumes at parse time.
+#[derive(Clone, Copy)]
 pub(super) enum Sig {
     /// No arguments; adjacent groups are ordinary content.
     None,
@@ -71,25 +96,54 @@ pub(super) enum Sig {
     /// `\rowcolor[model]{color}[left][right]`: the overhangs are optional
     /// and must not be taken from a following `\cellcolor`.
     RowColor,
-    /// Every adjacent `[..]` and `{..}`, discarded with the macro.
-    Greedy,
+    /// `\multirow[pos]{rows}[struts]{width}[shift]{text}`, where the width
+    /// may also be a bare `*` or `=`.
+    MultiRow,
+    /// Arguments that are discarded with the macro.
+    Ignored(&'static str),
+    /// A box: every argument but the last is layout.
+    Boxed(&'static str),
+    /// A TeX parameter or primitive with an unbraced value.
+    Assigned,
 }
+
+/// The macros the long lists of the vocabulary name, by name: every macro of
+/// a document asks for its signature, and most are on none of the lists.
+static LISTED: LazyLock<HashMap<&str, Sig>> = LazyLock::new(|| {
+    let citations = CITATIONS.iter().map(|(name, _)| (*name, Sig::Citation));
+    let assigned = ASSIGNED.iter().map(|name| (*name, Sig::Assigned));
+    let boxes = BOX_SPECS
+        .iter()
+        .map(|(name, spec)| (*name, Sig::Boxed(spec)));
+    let ignored = IGNORED_SPECS
+        .iter()
+        .map(|(name, spec)| (*name, Sig::Ignored(spec)));
+    citations
+        .chain(assigned)
+        .chain(boxes)
+        .chain(ignored)
+        .collect()
+});
 
 /// The signature of a macro name.
 pub(super) fn signature(name: &str) -> Sig {
-    if GREEDY_IGNORED.contains(&name) {
-        return Sig::Greedy;
-    }
-    if citation_kind(name).is_some() {
-        return Sig::Citation;
+    if let Some(listed) = LISTED.get(name) {
+        return *listed;
     }
     match name {
         "hline" => return Sig::None,
-        "toprule" | "midrule" | "bottomrule" | "item" => return Sig::OptOnly,
+        "toprule" | "midrule" | "bottomrule" | "item" | "tabularnewline" | "footnotemark"
+        | "addlinespace" => {
+            return Sig::OptOnly;
+        }
         "cline" | "cmidrule" => return Sig::Rule(1),
         "specialrule" => return Sig::Rule(3),
-        "href" | "textcolor" | "colorbox" => return Sig::Fixed(2),
-        "multicolumn" | "multirow" => return Sig::Fixed(3),
+        "href" | "textcolor" | "colorbox" | "captionof" | "texorpdfstring" | "subcaptionbox"
+        | "mintinline" => {
+            return Sig::Fixed(2);
+        }
+        "multicolumn" => return Sig::Fixed(3),
+        "multirow" => return Sig::MultiRow,
         "cellcolor" | "arrayrulecolor" | "doublerulesepcolor" => return Sig::Layout(1),
         "setcounter" => return Sig::Layout(2),
         "rowcolors" => return Sig::Layout(3),
@@ -98,6 +152,10 @@ pub(super) fn signature(name: &str) -> Sig {
     }
     let fixed_one = HEADINGS.iter().any(|(heading, _)| *heading == name)
         || is_text_wrapper(name)
+        || front_matter_role(name).is_some()
+        || SUB_FLOATS.contains(&name)
+        || is_picture(name)
+        || LITERAL_ARGS.contains(&name)
         || matches!(
             name,
             "title"
@@ -106,11 +164,11 @@ pub(super) fn signature(name: &str) -> Sig {
                 | "url"
                 | "caption"
                 | "footnote"
+                | "footnotetext"
                 | "marginpar"
                 | "thanks"
                 | "altaffiliation"
                 | "label"
-                | "includegraphics"
                 | "input"
                 | "include"
                 | "bibitem"
@@ -124,6 +182,19 @@ pub(super) struct Parser<'t> {
     pub(super) at: usize,
     depth: usize,
     tabbing: usize,
+    /// Set while the argument of a macro is a name or typewriter text, in
+    /// which `--`, quotes and `&` are the characters themselves.
+    pub(super) literal: bool,
+    /// Set in a table: `&` ends a cell even where signs are as written.
+    cells: bool,
+    /// The conditionals `\newif` declares, collected when first asked for.
+    declared_ifs: Option<HashSet<&'t str>>,
+    /// The code environments the document has declared so far.
+    declared_code: HashMap<String, Code>,
+    /// The sign that starts and ends code after a `\MakeShortVerb`.
+    short_verb: Option<u8>,
+    /// Scans for the end of an `\iffalse` that found none.
+    failed_scans: u8,
     pub(super) flattened: u64,
     no_brace_from: usize,
     no_bracket_from: usize,
@@ -150,6 +221,12 @@ impl<'t> Parser<'t> {
             at: 0,
             depth: 0,
             tabbing: 0,
+            literal: false,
+            cells: false,
+            declared_ifs: None,
+            declared_code: HashMap::new(),
+            short_verb: None,
+            failed_scans: 0,
             flattened: 0,
             no_brace_from: usize::MAX,
             no_bracket_from: usize::MAX,
@@ -177,6 +254,7 @@ impl<'t> Parser<'t> {
     pub(super) fn nodes(&mut self, terminator: Option<&str>) -> Vec<Node> {
         let mut nodes = Vec::new();
         let mut run = String::new();
+        let mut tabs = false;
         while self.at < self.text.len() {
             self.tick();
             if self.at >= self.text.len() {
@@ -184,13 +262,23 @@ impl<'t> Parser<'t> {
             }
             let rest = &self.text[self.at..];
             let c = rest.chars().next().expect("at is on a char boundary");
+            if self.short_verb.is_some_and(|sign| char::from(sign) == c) {
+                if let Some(code) = self.short_code() {
+                    flush_run(&mut run, &mut tabs, &mut nodes);
+                    nodes.push(code);
+                } else {
+                    run.push(c);
+                    self.at += 1;
+                }
+                continue;
+            }
             match c {
                 '%' => {
                     let line_end = rest.find('\n').map_or(self.text.len(), |n| self.at + n);
                     self.at = line_end;
                 }
                 '{' => {
-                    flush_run(&mut run, &mut nodes);
+                    flush_run(&mut run, &mut tabs, &mut nodes);
                     self.at += 1;
                     nodes.push(Node::Group(self.group()));
                 }
@@ -201,7 +289,7 @@ impl<'t> Parser<'t> {
                     self.at += 1;
                 }
                 '$' => {
-                    flush_run(&mut run, &mut nodes);
+                    flush_run(&mut run, &mut tabs, &mut nodes);
                     nodes.push(self.math());
                 }
                 '\\' => {
@@ -210,7 +298,7 @@ impl<'t> Parser<'t> {
                     {
                         break;
                     }
-                    flush_run(&mut run, &mut nodes);
+                    flush_run(&mut run, &mut tabs, &mut nodes);
                     if let Some(node) = self.control() {
                         nodes.push(node);
                     }
@@ -219,13 +307,30 @@ impl<'t> Parser<'t> {
                     run.push(' ');
                     self.at += 1;
                 }
+                '&' if !self.literal || self.cells => {
+                    // Nothing else puts one in a run of a table.
+                    run.push('&');
+                    tabs = true;
+                    self.at += 1;
+                }
+                '-' | '`' | '\'' if !self.literal => {
+                    let (printed, len) = ligature(rest);
+                    run.push(printed);
+                    self.at += len;
+                }
                 _ => {
-                    run.push(c);
-                    self.at += c.len_utf8();
+                    let first = c.len_utf8();
+                    let sign = self.short_verb.unwrap_or(b'%');
+                    let plain = rest.as_bytes()[first..]
+                        .iter()
+                        .take_while(|byte| !READ_APART.contains(byte) && **byte != sign)
+                        .count();
+                    run.push_str(&rest[..first + plain]);
+                    self.at += first + plain;
                 }
             }
         }
-        flush_run(&mut run, &mut nodes);
+        flush_run(&mut run, &mut tabs, &mut nodes);
         nodes
     }
 
@@ -320,6 +425,10 @@ impl<'t> Parser<'t> {
                 _ if self.tabbing > 0 && TAB_STOPS.contains(&first) => {
                     Some(Node::Text(" ".to_owned()))
                 }
+                '\\' => {
+                    self.skip_row_space();
+                    Some(simple_macro("\\".to_owned(), Vec::new()))
+                }
                 _ => {
                     let name = first.to_string();
                     let args = if accent_named(&name).is_some() {
@@ -350,15 +459,61 @@ impl<'t> Parser<'t> {
                 }
                 return None;
             }
-            "def" => {
+            "def" | "edef" | "gdef" | "xdef" => {
                 self.consume_def_declaration();
+                return None;
+            }
+            "iffalse" => {
+                self.skip_false_branch();
+                return None;
+            }
+            "ExplSyntaxOn" => {
+                // Programming, not text, up to the end of the document when
+                // it is never switched off.
+                let rest = &self.text[self.at..];
+                const OFF: &str = "\\ExplSyntaxOff";
+                self.at = rest
+                    .find(OFF)
+                    .map_or(self.text.len(), |n| self.at + n + OFF.len());
+                return None;
+            }
+            "verb" | "verb*" | "lstinline" => {
+                if let Some(code) = self.take_verb(&name) {
+                    return Some(code::verb(code));
+                }
+            }
+            _ if self.custom_macros.contains_key(name.trim_end_matches('*')) => {}
+            "Verb" | "Verb*" => {
+                if let Some(code) = self.take_verb(&name) {
+                    return Some(code::verb(code));
+                }
+            }
+            "url" | "path" | "nolinkurl" | "mintinline" => {
+                if let Some(node) = self.delimited_argument(&name) {
+                    return Some(node);
+                }
+            }
+            "lstnewenvironment"
+            | "DefineVerbatimEnvironment"
+            | "newtcblisting"
+            | "NewTCBListing"
+            | "DeclareTCBListing"
+            | "newminted" => self.declare_code(&name),
+            "MakeShortVerb" | "MakeShortVerb*" | "DefineShortVerb" | "DeleteShortVerb"
+            | "UndefineShortVerb" => {
+                self.short_verb(name.trim_end_matches('*'));
                 return None;
             }
             _ => {}
         }
 
         let base = name.trim_end_matches('*');
-        if let Some(spec) = self.custom_macros.get(base).cloned() {
+        if let Some(spec) = self
+            .custom_macros
+            .get(base)
+            .filter(|spec| !spec.reads_as_built_in(base))
+            .cloned()
+        {
             let raw_args = self.take_custom_args(spec.num_args, spec.opt_default.as_deref());
             return Some(Node::Macro {
                 name: base.to_owned(),
@@ -366,6 +521,7 @@ impl<'t> Parser<'t> {
                 opt2: None,
                 args: Vec::new(),
                 raw_args,
+                shows: Shows::CUSTOM,
             });
         }
         if base == "ensuremath" {
@@ -376,6 +532,7 @@ impl<'t> Parser<'t> {
                 opt2: None,
                 args: Vec::new(),
                 raw_args: vec![raw],
+                shows: Shows::default(),
             });
         }
         if accent_named(base).is_some() {
@@ -390,12 +547,85 @@ impl<'t> Parser<'t> {
         if symbol(base).is_some() {
             self.skip_blanks();
         }
-        Some(self.parse_builtin_macro(base))
+        let mut node = self.parse_builtin_macro(base);
+        if matches!(name.as_str(), "caption*" | "captionof*")
+            && let Node::Macro { shows, .. } = &mut node
+        {
+            *shows = shows.with(Shows::STARRED);
+        }
+        Some(node)
     }
 
     fn parse_builtin_macro(&mut self, base: &str) -> Node {
+        let outer = (self.literal, self.cells);
+        if takes_a_name(base) || base == "texttt" || LITERAL_ARGS.contains(&base) {
+            (self.literal, self.cells) = (true, false);
+        }
+        let node = self.read_builtin_macro(base);
+        (self.literal, self.cells) = outer;
+        node
+    }
+
+    fn read_builtin_macro(&mut self, base: &str) -> Node {
         let (opt, opt2, args) = match signature(base) {
             Sig::None => (None, None, Vec::new()),
+            Sig::Fixed(count) if matches!(base, "url" | "href") => {
+                let opt = self.take_opt();
+                let mut args: Vec<Vec<Node>> = Vec::new();
+                if let Some(url) = self.take_url() {
+                    args.push(if url.contains('\\') {
+                        // An address built from the document's own macros.
+                        let mut inner =
+                            Parser::with_custom(&url, Cancel::default(), self.custom_macros);
+                        inner.literal = true;
+                        inner.nodes(None)
+                    } else {
+                        vec![Node::Text(url)]
+                    });
+                }
+                if !args.is_empty() {
+                    args.extend(self.take_braced_nodes(count - 1));
+                }
+                (opt, None, args)
+            }
+            Sig::Fixed(count) if base == "captionof" => {
+                // `{type}[list entry]{caption}`
+                let mut args = self.take_braced_nodes(1);
+                let opt = self.take_opt();
+                args.extend(self.take_braced_nodes(count - 1));
+                (opt, None, args)
+            }
+            Sig::Fixed(_) if base == "subcaptionbox" => {
+                // `[list entry]{caption}[width][position]{content}`
+                let opt = self.take_opt();
+                let mut args = self.take_layout_nodes(1);
+                if !args.is_empty() {
+                    let saved = self.at;
+                    let _ = self.take_opt().and_then(|_| self.take_opt());
+                    let content = self.take_layout_nodes(1);
+                    if content.is_empty() {
+                        self.at = saved;
+                    }
+                    args.extend(content);
+                }
+                (opt, None, args)
+            }
+            Sig::Fixed(count) if SUB_FLOATS.contains(&base) => {
+                // `[list entry][caption]`: with one bracket, it is both.
+                let first = self.take_opt();
+                let second = if first.is_some() {
+                    self.take_opt()
+                } else {
+                    None
+                };
+                (second.or(first), None, self.take_layout_nodes(count))
+            }
+            Sig::Fixed(count) if base == "multicolumn" => {
+                let opt = self.take_opt();
+                let mut args = self.arguments_without_code(count - 1);
+                args.extend(self.take_layout_nodes(1));
+                (opt, None, args)
+            }
             Sig::OptOnly => (self.take_opt(), None, Vec::new()),
             Sig::Fixed(count) => {
                 let opt = self.take_opt();
@@ -403,7 +633,7 @@ impl<'t> Parser<'t> {
                 (opt, None, args)
             }
             Sig::Layout(count) => {
-                let opt = self.take_opt();
+                let opt = self.take_layout_opt();
                 let args = self.take_layout_nodes(count);
                 (opt, None, args)
             }
@@ -423,153 +653,56 @@ impl<'t> Parser<'t> {
                         break;
                     }
                 }
-                let _ = is_table_rule(base);
                 (None, None, Vec::new())
             }
             Sig::RowColor => {
-                let opt = self.take_opt();
+                let opt = self.take_layout_opt();
                 let args = self.take_layout_nodes(1);
                 let _ = self.take_opt();
                 let _ = self.take_opt();
                 (opt, None, args)
             }
-            Sig::Greedy => {
-                self.consume_greedy_args();
+            Sig::MultiRow => {
+                let _ = self.take_opt();
+                let mut args = self.take_braced_nodes(1);
+                let _ = self.take_opt();
+                self.skip_ws();
+                if self.text[self.at..].starts_with(['*', '=']) {
+                    self.at += 1;
+                    args.push(Vec::new());
+                } else {
+                    args.extend(self.take_braced_nodes(1));
+                }
+                let _ = self.take_opt();
+                args.extend(self.take_groups(1, Self::skip_layout_gap));
+                (None, None, args)
+            }
+            Sig::Ignored(spec) => {
+                self.skip_args(spec);
+                (None, None, Vec::new())
+            }
+            Sig::Boxed(spec) => {
+                let saved = self.at;
+                self.skip_args(&spec[..spec.len() - 1]);
+                let args = self.take_groups(1, Self::skip_layout_gap);
+                if args.is_empty() {
+                    self.at = saved;
+                }
+                (None, None, args)
+            }
+            Sig::Assigned => {
+                self.skip_assigned_value();
                 (None, None, Vec::new())
             }
         };
         Node::Macro {
             name: base.to_owned(),
-            opt,
-            opt2,
+            opt: opt.map(String::into_boxed_str),
+            opt2: opt2.map(String::into_boxed_str),
+            shows: Shows::in_macro(base, &args),
             args,
             raw_args: Vec::new(),
         }
-    }
-
-    fn take_braced_nodes(&mut self, count: usize) -> Vec<Vec<Node>> {
-        self.take_groups(count, Self::skip_ws)
-    }
-
-    /// Brace groups that may each follow a comment or one line end.
-    fn take_layout_nodes(&mut self, count: usize) -> Vec<Vec<Node>> {
-        self.take_groups(count, Self::skip_inline_arg_gap)
-    }
-
-    fn take_groups(&mut self, count: usize, skip_gap: fn(&mut Self)) -> Vec<Vec<Node>> {
-        let mut args = Vec::new();
-        for _ in 0..count {
-            let saved = self.at;
-            skip_gap(self);
-            if self.text[self.at..].starts_with('{') {
-                self.at += 1;
-                args.push(self.group());
-            } else {
-                self.at = saved;
-                break;
-            }
-        }
-        args
-    }
-
-    fn consume_greedy_args(&mut self) {
-        loop {
-            let saved = self.at;
-            self.skip_inline_arg_gap();
-            if self.text[self.at..].starts_with('[') {
-                if self.take_opt().is_none() {
-                    self.at = saved;
-                    break;
-                }
-            } else if self.text[self.at..].starts_with('{') {
-                if self.take_braced_raw().is_none() {
-                    self.at = saved;
-                    break;
-                }
-            } else {
-                self.at = saved;
-                break;
-            }
-        }
-    }
-
-    fn consume_def_declaration(&mut self) {
-        let saved = self.at;
-        self.skip_inline_arg_gap();
-        if !self.text[self.at..].starts_with('\\') {
-            self.at = saved;
-            return;
-        }
-        let mut scanned = 0usize;
-        while self.at < self.text.len() && scanned < MAX_ENV_NAME {
-            let rest = &self.text[self.at..];
-            if rest.starts_with('{') {
-                let _ = self.take_braced_raw();
-                return;
-            }
-            if rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n") {
-                return;
-            }
-            let ch = rest.chars().next().expect("non-empty");
-            self.at += ch.len_utf8();
-            scanned += ch.len_utf8();
-        }
-    }
-
-    fn take_custom_args(&mut self, num_args: u8, opt_default: Option<&str>) -> Vec<String> {
-        let mut args = Vec::new();
-        if let Some(default_val) = opt_default {
-            args.push(self.take_opt().unwrap_or_else(|| default_val.to_owned()));
-        }
-        let needed = usize::from(num_args).saturating_sub(args.len());
-        for _ in 0..needed {
-            let saved = self.at;
-            self.skip_inline_arg_gap();
-            let rest = &self.text[self.at..];
-            if rest.starts_with('{') {
-                if let Some(raw) = self.take_braced_raw() {
-                    args.push(raw);
-                    continue;
-                }
-                self.at = saved;
-                break;
-            }
-            if rest.starts_with('\\') {
-                args.push(self.take_single_cs_token());
-                continue;
-            }
-            if let Some(ch) = rest
-                .chars()
-                .next()
-                .filter(|c| !c.is_whitespace() && *c != '}')
-            {
-                self.at += ch.len_utf8();
-                args.push(ch.to_string());
-                continue;
-            }
-            self.at = saved;
-            break;
-        }
-        while args.len() < usize::from(num_args) {
-            args.push(String::new());
-        }
-        args
-    }
-
-    fn take_single_cs_token(&mut self) -> String {
-        let start = self.at;
-        self.at += 1;
-        let rest = &self.text[self.at..];
-        let Some(first) = rest.chars().next() else {
-            return "\\".to_owned();
-        };
-        if first.is_ascii_alphabetic() {
-            let letters = rest.chars().take_while(char::is_ascii_alphabetic).count();
-            self.at += letters;
-        } else {
-            self.at += first.len_utf8();
-        }
-        self.text[start..self.at].to_owned()
     }
 
     /// `\[..\]` or `\(..\)`, opener already consumed.
@@ -605,9 +738,19 @@ impl<'t> Parser<'t> {
                 let opt = self.take_opt();
                 let arg = self.take_braced_raw();
                 (opt, arg)
-            } else if name == "tabular*" {
+            } else if base == "tcblisting" {
+                // `{options}`
+                let _ = self.take_braced_raw();
+                (None, None)
+            } else if MATH_ENVS.contains(&base) || self.starts_with_code(base) {
+                // A bracket that opens a formula or code is part of it.
+                (None, None)
+            } else if matches!(name.as_str(), "tabular*" | "supertabular*")
+                || matches!(base, "tabularx" | "tabulary" | "xltabular")
+            {
                 // `\begin{tabular*}{width}[pos]{cols}`: the width is not
                 // the column specification, and `[pos]` sits after it.
+                let _ = (base == "xltabular").then(|| self.take_opt());
                 let arg = self.take_braced_raw();
                 let opt = self.take_opt();
                 (opt, arg)
@@ -619,7 +762,9 @@ impl<'t> Parser<'t> {
             self.flattened += 1;
             return None;
         }
-        if VERBATIM_ENVS.contains(&base) || MATH_ENVS.contains(&base) || base == "tikzpicture" {
+        let code = self.code_environment(base, opt.as_deref());
+        if matches!(code, Some(Code::Raw(_))) || MATH_ENVS.contains(&base) || base == "tikzpicture"
+        {
             let marker = format!("\\end{{{name}}}");
             let start = self.at;
             let end = self.text[self.at..]
@@ -627,10 +772,19 @@ impl<'t> Parser<'t> {
                 .map_or(self.text.len(), |n| self.at + n);
             let raw = self.text[start..end].to_owned();
             self.at = (end + marker.len()).min(self.text.len());
+            let (name, arg) = match code {
+                // One of the document is named like what it is made of.
+                Some(Code::Raw(Some(language))) => ("minted".to_owned(), Some(language)),
+                Some(Code::Raw(None)) if !VERBATIM_ENVS.contains(&base) => {
+                    ("verbatim".to_owned(), arg)
+                }
+                _ => (name, arg),
+            };
             return Some(Node::Environment {
+                shows: Shows::in_environment(&name, &[]),
                 name,
-                opt,
-                arg,
+                opt: opt.map(String::into_boxed_str),
+                arg: arg.map(String::into_boxed_str),
                 raw,
                 body: Vec::new(),
             });
@@ -639,7 +793,25 @@ impl<'t> Parser<'t> {
         self.depth += 1;
         let tabbing = usize::from(base == "tabbing");
         self.tabbing += tabbing;
-        let body = self.nodes(Some(&name));
+        let outer = (self.literal, self.cells);
+        let with_commands = matches!(code, Some(Code::WithCommands));
+        self.literal |= with_commands;
+        self.cells = !with_commands && (self.cells || TABULAR_ENVS.contains(&base));
+        let preamble = TABULAR_ENVS
+            .contains(&base)
+            .then(|| self.preamble_without_code())
+            .flatten();
+        let mut body = self.nodes(Some(&name));
+        if let Some(preamble) = preamble {
+            body.insert(0, preamble);
+        }
+        (self.literal, self.cells) = outer;
+        // The walk knows all of these by one name.
+        let name = if with_commands {
+            CODE_WITH_COMMANDS.to_owned()
+        } else {
+            name
+        };
         self.tabbing -= tabbing;
         self.depth -= 1;
         if self.text[self.at..].starts_with("\\end") {
@@ -651,278 +823,30 @@ impl<'t> Parser<'t> {
             }
         }
         Some(Node::Environment {
+            shows: Shows::in_environment(&name, &body),
             name,
-            opt,
-            arg,
+            opt: opt.map(String::into_boxed_str),
+            arg: arg.map(String::into_boxed_str),
             raw: String::new(),
             body,
         })
     }
+}
 
-    fn consume_layout_args(&mut self, spec: &str) {
-        for ch in spec.chars() {
-            match ch {
-                '[' => {
-                    let _ = self.take_opt();
-                }
-                '{' => {
-                    let _ = self.take_braced_raw();
-                }
-                _ => {}
-            }
+/// The character LaTeX prints for the dashes or quotes at the start of
+/// `text`, and the bytes they take.
+fn ligature(text: &str) -> (char, usize) {
+    for (source, printed) in [("---", '—'), ("--", '–'), ("``", '“'), ("''", '”')] {
+        if text.starts_with(source) {
+            return (printed, source.len());
         }
     }
-
-    /// Brace-aware optional `[...]` argument bounded to [`MAX_OPT_BYTES`].
-    fn take_opt(&mut self) -> Option<String> {
-        let saved = self.at;
-        self.skip_inline_arg_gap();
-        if !self.text[self.at..].starts_with('[') || self.at >= self.no_bracket_from {
-            self.at = saved;
-            return None;
-        }
-        let content_start = self.at + 1;
-        if self.next_close_bracket < content_start {
-            match self.text[content_start..].find(']') {
-                Some(offset) => self.next_close_bracket = content_start + offset,
-                None => {
-                    self.no_bracket_from = content_start;
-                    self.at = saved;
-                    return None;
-                }
-            }
-        }
-        if self.next_close_bracket - content_start >= MAX_OPT_BYTES {
-            self.at = saved;
-            return None;
-        }
-        let mut bracket_depth = 1usize;
-        let mut brace_depth = 0usize;
-        let mut backslashes = 0usize;
-        let mut chars = self.text[content_start..].char_indices().peekable();
-        while let Some((index, c)) = chars.next() {
-            if index >= MAX_OPT_BYTES {
-                self.at = saved;
-                return None;
-            }
-            match c {
-                '\\' => {
-                    backslashes += 1;
-                    continue;
-                }
-                '%' if backslashes.is_multiple_of(2) => {
-                    backslashes = 0;
-                    while let Some(&(_, next)) = chars.peek() {
-                        if next == '\n' {
-                            break;
-                        }
-                        chars.next();
-                    }
-                    continue;
-                }
-                '\n' if brace_depth == 0 => {
-                    let after_nl = self.text[content_start + index + 1..]
-                        .trim_start_matches([' ', '\t', '\r']);
-                    if after_nl.starts_with('\n') {
-                        self.at = saved;
-                        return None;
-                    }
-                }
-                '{' if backslashes.is_multiple_of(2) => brace_depth += 1,
-                '}' if backslashes.is_multiple_of(2) => brace_depth = brace_depth.saturating_sub(1),
-                '[' if backslashes.is_multiple_of(2) && brace_depth == 0 => bracket_depth += 1,
-                ']' if backslashes.is_multiple_of(2) && brace_depth == 0 => {
-                    bracket_depth -= 1;
-                    if bracket_depth == 0 {
-                        let inner = self.text[content_start..content_start + index].to_owned();
-                        self.at = content_start + index + 1;
-                        return Some(inner);
-                    }
-                }
-                _ => {}
-            }
-            backslashes = 0;
-        }
-        self.at = saved;
-        None
-    }
-
-    /// Optional `(lr)` trim specifier used by booktabs `\cmidrule`.
-    fn take_paren_trim(&mut self) -> Option<String> {
-        let saved = self.at;
-        self.skip_ws();
-        let rest = self.text[self.at..].strip_prefix('(')?;
-        let mut limit = rest.len().min(64);
-        while !rest.is_char_boundary(limit) {
-            limit -= 1;
-        }
-        let Some(close) = rest[..limit].find(')') else {
-            self.at = saved;
-            return None;
-        };
-        if rest[..close].contains('\n') {
-            self.at = saved;
-            return None;
-        }
-        let inner = rest[..close].to_owned();
-        let rest_start = self.text.len() - rest.len();
-        self.at = rest_start + close + 1;
-        Some(inner)
-    }
-
-    /// Raw balanced `{...}` group, skipping inline spaces and comments before `{`.
-    fn take_braced_raw(&mut self) -> Option<String> {
-        let saved = self.at;
-        self.skip_inline_arg_gap();
-        if !self.text[self.at..].starts_with('{') || self.at >= self.no_brace_from {
-            self.at = saved;
-            return None;
-        }
-        let inner_start = self.at + 1;
-        let mut depth = 1usize;
-        let mut backslashes = 0usize;
-        let mut chars = self.text[inner_start..].char_indices().peekable();
-        while let Some((index, c)) = chars.next() {
-            match c {
-                '\\' => {
-                    backslashes += 1;
-                    continue;
-                }
-                '%' if backslashes.is_multiple_of(2) => {
-                    backslashes = 0;
-                    while let Some(&(_, next)) = chars.peek() {
-                        if next == '\n' {
-                            break;
-                        }
-                        chars.next();
-                    }
-                    continue;
-                }
-                '{' if backslashes.is_multiple_of(2) => depth += 1,
-                '}' if backslashes.is_multiple_of(2) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner = self.text[inner_start..inner_start + index].to_owned();
-                        self.at = inner_start + index + 1;
-                        return Some(inner);
-                    }
-                }
-                _ => {}
-            }
-            backslashes = 0;
-        }
-        self.no_brace_from = saved;
-        self.at = saved;
-        None
-    }
-
-    /// Text up to (and consuming) `close`; `None` at EOF.
-    fn take_until(&mut self, close: char) -> Option<String> {
-        let absent_from = match close {
-            '}' => &mut self.no_brace_from,
-            ']' => &mut self.no_bracket_from,
-            _ => return self.scan_until(close),
-        };
-        if self.at >= *absent_from {
-            return None;
-        }
-        let Some(end) = self.text[self.at..].find(close) else {
-            *absent_from = self.at;
-            return None;
-        };
-        let inner = self.text[self.at..self.at + end].to_owned();
-        self.at += end + close.len_utf8();
-        Some(inner)
-    }
-
-    fn scan_until(&mut self, close: char) -> Option<String> {
-        let end = self.text[self.at..].find(close)?;
-        let inner = self.text[self.at..self.at + end].to_owned();
-        self.at += end + close.len_utf8();
-        Some(inner)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.text[self.at..].starts_with([' ', '\t']) {
-            self.at += 1;
-        }
-    }
-
-    /// Skip spaces, tabs, `%...\n` comments, and at most one line break.
-    fn skip_inline_arg_gap(&mut self) {
-        let mut saw_newline = false;
-        loop {
-            self.skip_ws();
-            let rest = &self.text[self.at..];
-            if rest.starts_with('%') {
-                let end = rest.find('\n').map_or(self.text.len(), |n| self.at + n);
-                self.at = end;
-                continue;
-            }
-            if !saw_newline
-                && let Some(after) = rest
-                    .strip_prefix("\r\n")
-                    .or_else(|| rest.strip_prefix('\n'))
-            {
-                let next = after.trim_start_matches([' ', '\t']);
-                if !next.starts_with(['\n', '\r']) {
-                    saw_newline = true;
-                    self.at = self.text.len() - next.len();
-                    continue;
-                }
-            }
-            break;
-        }
-    }
-
-    /// Skip blanks and at most one line end after a control word.
-    fn skip_blanks(&mut self) {
-        self.skip_ws();
-        let rest = &self.text[self.at..];
-        let Some(line) = rest
-            .strip_prefix("\r\n")
-            .or_else(|| rest.strip_prefix('\n'))
-        else {
-            return;
-        };
-        let next = line.trim_start_matches([' ', '\t']);
-        if next.is_empty() || next.starts_with(['\n', '\r']) {
-            return;
-        }
-        self.at = self.text.len() - next.len();
-    }
-
-    fn accent_base(&mut self) -> Vec<Vec<Node>> {
-        let rest = &self.text[self.at..];
-        let mut chars = rest.chars();
-        match chars.next() {
-            Some('{') => {
-                self.at += 1;
-                vec![self.group()]
-            }
-            Some('\\') => {
-                let name = chars.as_str();
-                let letters = name.chars().take_while(char::is_ascii_alphabetic).count();
-                let dotless = &name[..letters];
-                if dotless == "i" || dotless == "j" {
-                    self.at += 1 + letters;
-                    self.skip_blanks();
-                    vec![vec![simple_macro(dotless.to_owned(), Vec::new())]]
-                } else {
-                    Vec::new()
-                }
-            }
-            Some(letter) if letter.is_alphanumeric() => {
-                self.at += letter.len_utf8();
-                vec![vec![Node::Text(letter.to_string())]]
-            }
-            _ => Vec::new(),
-        }
-    }
+    (text.chars().next().unwrap_or(' '), 1)
 }
 
 fn simple_macro(name: String, args: Vec<Vec<Node>>) -> Node {
     Node::Macro {
+        shows: Shows::in_macro(&name, &args),
         name,
         opt: None,
         opt2: None,
@@ -932,8 +856,13 @@ fn simple_macro(name: String, args: Vec<Vec<Node>>) -> Node {
 }
 
 /// Close a pending text run into the node list.
-fn flush_run(run: &mut String, nodes: &mut Vec<Node>) {
+fn flush_run(run: &mut String, tabs: &mut bool, nodes: &mut Vec<Node>) {
     if !run.is_empty() {
-        nodes.push(Node::Text(std::mem::take(run)));
+        let text = std::mem::take(run);
+        nodes.push(if std::mem::take(tabs) {
+            Node::Cells(text)
+        } else {
+            Node::Text(text)
+        });
     }
 }

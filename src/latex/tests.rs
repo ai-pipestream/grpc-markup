@@ -290,7 +290,7 @@ fn a_column_specification_is_geometry_rather_than_something_to_skip() {
         panic!("one group, got {nodes:?}");
     };
     assert_eq!(
-        column_specs(spec)
+        column_specs(spec, &Macros::default())
             .iter()
             .map(|column| column.align)
             .collect::<Vec<_>>(),
@@ -305,7 +305,7 @@ fn a_column_specification_is_geometry_rather_than_something_to_skip() {
     let Some(Node::Group(spec)) = nodes.first() else {
         panic!("one group");
     };
-    let columns = column_specs(spec);
+    let columns = column_specs(spec, &Macros::default());
     assert_eq!(columns.len(), 2);
     assert_eq!(columns[1].align, pb::Alignment::Justify as i32);
     assert_eq!(columns[1].width.as_deref(), Some("5cm"));
@@ -417,7 +417,8 @@ fn preamble_metadata_is_scanned_before_the_body() {
     );
     assert_eq!(title.as_deref(), Some("The Title"));
     assert_eq!(authors.len(), 1);
-    assert_eq!(flatten_nodes(authors[0], &Macros::default()), "Ada");
+    assert_eq!(authors[0].0, "author");
+    assert_eq!(flatten_nodes(authors[0].2, &Macros::default()), "Ada");
     assert_eq!(date.as_deref(), Some("1843"));
 }
 

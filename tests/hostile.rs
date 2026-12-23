@@ -438,6 +438,15 @@ fn unclosed_end_and_begin_runs_are_linear() {
         "\\item[",
         "\\newcommand{",
         "\\newcommand\\a{",
+        "\\url{",
+        "\\verb|x",
+        "\\newtheorem{",
+        "\\newenvironment{",
+        "\\multirow{2}{*}{",
+        "\\begin{figure}\\caption{",
+        "\\begin{center}\\caption{x}",
+        "\\\\[",
+        "\\looseness=",
     ] {
         let outcome = hostile(Format::Latex, opener.repeat(1_000_000 / opener.len()));
         outcome.within(Duration::from_secs(10));
@@ -656,4 +665,161 @@ fn end_tags_that_match_nothing_open_stay_linear() {
     let outcome = hostile(Format::Vtt, vtt_cue_with_tags("<b>", "</b>", 60_000));
     outcome.within(Duration::from_secs(5));
     assert_eq!(outcome.cue_text().trim(), "x");
+}
+
+#[test]
+fn nested_floats_cost_their_size_and_not_their_depth_times_it() {
+    let payload = "{a}".repeat(80_000);
+    let caption = "\\includegraphics{x}\\caption{c}";
+    let mut times = Vec::new();
+    for (open, close) in [
+        ("\\begin{center}", "\\end{center}"),
+        ("\\begin{minipage}{1cm}", "\\end{minipage}"),
+        ("\\begin{figure}", "\\end{figure}"),
+        ("\\subfloat[s]{", "}"),
+        ("\\fbox{", "}"),
+        ("\\begin{itemize}\\item ", "\\end{itemize}"),
+    ] {
+        let nested = |depth: usize| {
+            let document = format!(
+                "{}{payload}{caption}{}",
+                open.repeat(depth),
+                close.repeat(depth)
+            );
+            let outcome = hostile(Format::Latex, document);
+            outcome.status();
+            outcome.elapsed
+        };
+        // The least of a few runs, since other tests share the machine.
+        let least = |depth: usize| (0..3).map(|_| nested(depth)).min().expect("three runs");
+        times.push((open, least(1), least(110)));
+    }
+    for (open, flat, deep) in times {
+        assert!(deep < flat * 8, "{open}: {deep:?} against {flat:?}");
+    }
+}
+
+#[test]
+fn latex_that_is_read_ahead_is_read_once() {
+    // Each of these took seconds to minutes: a search that starts over for
+    // every name, every `\verb`, every caption or every spanning cell.
+    let delimiter = "\\newcommand{\\be}{\\begin{equation}}\\begin{document}";
+    let signs: String = (0..60_000)
+        .filter_map(|n| char::from_u32(0x4E00 + n % 20_000))
+        .map(|sign| format!("\\verb{sign}"))
+        .collect();
+    let covered = format!(
+        "\\begin{{tabular}}{{l}}{}\\\\\n{}\\end{{tabular}}",
+        "\\multirow{10000}*{x}&".repeat(1000),
+        "\\multicolumn{1000}{c}{}\\\\\n".repeat(4000)
+    );
+    for (document, name) in [
+        (
+            format!("{}{}", "\\newtheorem{".repeat(60_000), "}".repeat(60_000)),
+            "theorem names",
+        ),
+        ("\\newcolumntype{X}{".repeat(60_000), "column types"),
+        (
+            "\\newcolumntype{X}[%".repeat(20_000),
+            "column type arguments",
+        ),
+        ("\\newtheorem{x}[%".repeat(20_000), "theorem counters"),
+        (
+            format!(
+                "\\newcolumntype{{A}}{{{}AA}}{}",
+                "|".repeat(4000),
+                "\\begin{tabular}{A}a\\end{tabular}".repeat(2000)
+            ),
+            "column types in many tables",
+        ),
+        (
+            (0..2000)
+                .map(|n| format!("\\newcommand{{\\m{}}}{{\\m{}}}", letters(n), letters(n + 1)))
+                .collect::<String>()
+                + &"\\ma{\\ma ".repeat(20_000),
+            "macros that use each other",
+        ),
+        (
+            format!(
+                "\\newcommand{{\\a}}{{{}{}}}\\begin{{figure}}\\a\\a\\end{{figure}}",
+                "\\begin{".repeat(60_000),
+                "}".repeat(60_000)
+            ),
+            "names in a definition",
+        ),
+        (
+            format!(
+                "\\newcommand{{\\i}}{{\\includegraphics{{x}}\\caption{{c}}}}{}{}{}",
+                "\\begin{figure}".repeat(60),
+                "\\i ".repeat(10_000),
+                "\\caption{d}\\end{figure}".repeat(60)
+            ),
+            "macros in nested floats",
+        ),
+        (format!("{delimiter}{signs}"), "verb"),
+        (
+            format!(
+                "\\begin{{figure}}\\begin{{tabular}}{{l}}A\\end{{tabular}}{}{}\\end{{figure}}",
+                "\\captionof{table}{c}".repeat(20_000),
+                "\\includegraphics{x}".repeat(20_000)
+            ),
+            "captions",
+        ),
+        (covered, "covered rows"),
+        ("\\iffalse \\ifmine\\a \\fi ".repeat(60_000), "conditionals"),
+    ] {
+        let outcome = hostile(Format::Latex, document);
+        assert!(outcome.result.is_ok(), "{name}: {:?}", outcome.result);
+        assert!(
+            outcome.elapsed < Duration::from_secs(8),
+            "{name}: {:?}",
+            outcome.elapsed
+        );
+    }
+}
+
+/// A number written with letters, as a macro name has to be.
+fn letters(number: usize) -> String {
+    let digit = |place: u32| char::from(b'a' + (number / 26_usize.pow(place) % 26) as u8);
+    (0..3).map(digit).collect()
+}
+
+#[test]
+fn an_environment_a_macro_opens_draws_on_the_expansion_budget() {
+    let words = "w ".repeat(110);
+    let document = format!(
+        "\\newcommand{{\\a}}{{\\begin{{x}}{words}}}\n\\begin{{document}}\n{}\\end{{document}}",
+        "\\a".repeat(200_000)
+    );
+    let size = document.len();
+    let outcome = hostile(Format::Latex, document);
+    outcome.within(BOUND);
+    let text = outcome.text().len();
+    assert!(text < size * 12, "{text} bytes from {size}");
+}
+
+#[test]
+fn chained_macros_do_not_add_up_their_nesting() {
+    // Each macro nests as deep as a document may, and calls the next.
+    for (open, close) in [
+        ("\\begin{figure}", "\\end{figure}"),
+        ("\\textbf{", "}"),
+        ("\\subfloat{", "}"),
+        ("\\begin{center}\\caption{c}", "\\end{center}"),
+    ] {
+        let mut document = String::new();
+        for n in 0..15u8 {
+            let (name, next) = (char::from(b'a' + n), char::from(b'b' + n));
+            document.push_str(&format!(
+                "\\newcommand{{\\x{name}}}{{{}\\x{next} {}}}\n",
+                open.repeat(100),
+                close.repeat(100)
+            ));
+        }
+        document.push_str("\\begin{document}Before \\xa after.\\end{document}");
+        let outcome = hostile(Format::Latex, document);
+        assert!(outcome.result.is_ok(), "{open}: {:?}", outcome.result);
+        assert!(outcome.text().contains("after."), "{open}");
+        assert!(outcome.warned(pb::WarningCode::UnmappedConstruct, "expansion"));
+    }
 }

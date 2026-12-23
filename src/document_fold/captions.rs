@@ -8,11 +8,16 @@ impl DocumentFold {
     /// A caption item just created: the picture right before it takes it,
     /// otherwise it waits for the picture right after it.
     ///
-    /// A caption with a role names a figure that shows no picture for it, so
-    /// it belongs to no picture next to it.
+    /// A role says more than adjacency does: a `subfigure` caption stands
+    /// before its picture and never belongs to the one before it, and a
+    /// caption with another role names a float that shows no picture here.
     pub(super) fn bind_caption(&mut self, caption_ref: String, role: &str) {
         if !role.is_empty() {
-            self.adjacent = Adjacent::Nothing;
+            self.adjacent = if role == "subfigure" {
+                Adjacent::Caption(caption_ref)
+            } else {
+                Adjacent::Nothing
+            };
             return;
         }
         match std::mem::take(&mut self.adjacent) {

@@ -199,20 +199,22 @@ here, and the mapping covers the constructs below.
 
 | Source construct | Wire |
 |---|---|
-| preamble | skipped; `\title` surfaces as `MarkupInfo.title` and a `BLOCK_LABEL_TITLE` block, `\author` splits on `\and` with `\thanks`/`\altaffiliation` emitted right after each author, `\date` as a paragraph with `role: "date"` |
+| preamble | skipped; `\title` surfaces as `MarkupInfo.title` and a `BLOCK_LABEL_TITLE` block, `\author` splits on `\and` with `\thanks`/`\altaffiliation` emitted right after each author, `\date` as a paragraph with `role: "date"`, an `abstract` before the body as if it opened the body |
+| front matter | `\affiliation`, `\affil`, `\address`, `\institute` (`role: "affiliation"`), `\email` and `\preprint` are a paragraph each, one per `\and` part. The marker of `\author[1]` / `\affil[1]`, or an ORCID in that place, stays in brackets; a short name there is dropped |
 | `\section` family | `BLOCK_LABEL_SECTION_HEADER`: levels are part/chapter/section 1, subsection 2, subsubsection 3, paragraph 4, subparagraph 5 |
-| text runs | paragraphs split at blank lines; `\textbf`, `\textit`, `\emph`, `\texttt`, `\underline` and `\textsc` leave the run they cover, `\cite`/`\citep`/`\citet`/`\citealt`/`\citealp` and the other citation variants leave a citation reference per key (keeping `[post]` / `[pre][post]` notes outside the key span), `\ref`/`\pageref`/`\cref`/`\Cref`/`\autoref`/`\vref` a cross reference and `\eqref` an equation reference, `\href{u}{t}` and `\url{u}` a link run, `$..$` and `\ensuremath{..}` math runs keeping their TeX, `~` a space, `\%` and friends their character; `%` comments stripped. Spacing macros (`\hspace`, `\linebreak`, `\pagebreak`, `\par`, `\smallskip`, `\medskip`, `\bigskip`, `\clearpage`) leave a word break so adjacent words never join |
-| `\label` | the `anchor_id` of the block it follows (a heading, a caption, a formula) or of the paragraph it sits in. Inside a `figure` or `table` float it names the float: the picture's or the table's own `anchor_id`, never the caption beside it, because that is what a `\ref` to a figure means |
+| text runs | paragraphs split at blank lines; `\textbf`, `\textit`, `\emph`, `\texttt`, `\underline` and `\textsc` leave the run they cover, `\cite`/`\citep`/`\citet`/`\citealt`/`\citealp` and the other citation variants leave a citation reference per key (keeping `[post]` / `[pre][post]` notes outside the key span), `\ref`/`\Ref`/`\pageref`/`\cref`/`\Cref`/`\autoref`/`\vref` a cross reference and `\eqref` an equation reference, `\href{u}{t}` and `\url{u}` a link run, `$..$` and `\ensuremath{..}` math runs keeping their TeX, `~` a space, `\%` and friends their character; `\nolinkurl`, `\path`, `\doi`, `\code`, `\detokenize` and `\mintinline` keep the dashes, quotes and `&` of their argument; that of `\nolinkurl`, `\path`, `\url` and `\mintinline` may also stand between two signs, as in `|..|`; `%` comments stripped. Spacing macros (`\hspace`, `\linebreak`, `\pagebreak`, `\par`, `\smallskip`, `\medskip`, `\bigskip`, `\clearpage`) leave a word break so adjacent words never join |
+| `\label` | the `anchor_id` of the block it follows (a heading, a caption, a formula) or of the paragraph it sits in. Inside a `figure` or `table` float it names the float: the picture's or the table's own `anchor_id`, because that is what a `\ref` to a figure means. Only where the picture has a label already, as a part or by a second `\label`, does the caption keep its own. A table has one `anchor_id`: where it is taken, by a part or a second `\label`, the caption of the whole float is a `CAPTION` block of its own with the other |
 | `\footnote` | a `FOOTNOTE` block whose `anchor_id` the marker run left in the interrupted paragraph points at |
-| `itemize`/`enumerate`/`description` | nested `BLOCK_LABEL_LIST_ITEM`s, `enumerated` for enumerate, description terms as `term: ` lead-ins. An enumerate that counts from 1 keeps an empty `marker`; `start=N`, `resume` and `\setcounter{enumi}{N}` write the printed number (`7.`) onto `marker` |
-| `tabular` / `tabular*` | table events: the preamble (`{|l|c|p{5cm}|}`) as the table's `columns`, `&` splits cells, `\\` ends rows, rules (`\hline`, `\cline`, `\cmidrule`, `\toprule`, `\midrule`, `\bottomrule`, `\specialrule`) and color macros (`\cellcolor`, `\rowcolor`, `\rowcolors`, `\arrayrulecolor`, `\doublerulesepcolor`) dropped cleanly, `\multicolumn` and `\multirow` as spans. `tabular*` consumes `{width}` and optional `[pos]` before the column spec |
-| `verbatim`/`lstlisting`/`minted` | `BLOCK_LABEL_CODE`, verbatim, `[language={[Dialect]Base}]` and `minted` `{language}` as the declared language; `tikzpicture` as code declared `tikz` (no renderer here) |
-| equation family, `$$..$$`, `\[..\]` | `BLOCK_LABEL_FORMULA` with `\label{...}` lifted into `anchor_id`; `$..$` stays inline as a math run |
-| `\includegraphics` | `ImageBlock`, path verbatim; `\caption` a `CAPTION` block; `\footnote`/`\marginpar` `FOOTNOTE` blocks |
+| `itemize`/`enumerate`/`description` | nested `BLOCK_LABEL_LIST_ITEM`s, `enumerated` for enumerate, description terms as `term: ` lead-ins. An enumerate that counts from 1 keeps an empty `marker`; `start=N`, `resume`, `resume=series` and `\setcounter{enumi}{N}` write the printed number (`7.`) onto `marker` |
+| `tabular`, `tabular*`, `tabularx`, `tabulary`, `longtable`, `supertabular`, `xltabular` | table events: the preamble (`{|l|c|p{5cm}|}`) as the table's `columns`, `&` splits cells, `\\` ends rows, rules (`\hline`, `\cline`, `\cmidrule`, `\toprule`, `\midrule`, `\bottomrule`, `\specialrule`) and color macros (`\cellcolor`, `\rowcolor`, `\rowcolors`, `\arrayrulecolor`, `\doublerulesepcolor`) dropped cleanly, `\multicolumn` and `\multirow` as spans, one inside the other included. The empty cells LaTeX wants under a `\multirow` are not cells; a cell with text there ends the span above it, and a row of nothing but such cells is said by the `row_index` it skips. A span ends with its table. Every letter of the preamble is a column (`X`, `L`, `S`), but `V{3}` is a rule; a type of the document's own is what its `\newcolumntype` stands for, which may be several columns or none; `>{\raggedright}`, `>{\centering}` and `>{\raggedleft}` align the column after them; `*{n}{...}` repeats. A `longtable` is read as its first page: the rows before `\endfirsthead` (or `\endhead`) as header rows, the body, the rows of the last foot; what only later pages repeat is dropped. A first head without a row leaves the columns without names, so then the rows of the other head that have several cells are the header; a line across the page ("continued") is not. `\\[2pt]` loses its length. The widths and positions before the column spec are consumed. A macro of the document that holds tabs and row ends makes cells and rows |
+| `verbatim`, `lstlisting`, `minted`, `Verbatim` and the other code environments of fancyvrb, moreverb, tcolorbox and Sweave, and those declared by `\lstnewenvironment`, `\DefineVerbatimEnvironment`, `\newtcblisting`, `\NewTCBListing`, `\DeclareTCBListing` and `\newminted` | `BLOCK_LABEL_CODE`, verbatim (one in which commands work, by `commandchars` or as `alltt`, is text that keeps its dashes, quotes and `&`), `[language={[Dialect]Base}]` and `minted` `{language}` as the declared language; `tikzpicture` as code declared `tikz` (no renderer here) |
+| equation family, `$$..$$`, `\[..\]` | `BLOCK_LABEL_FORMULA`, inside its `\begin{align}`..`\end{align}` because alignment and numbering are in that name (`displaymath`, `$$` and `\[` are plain delimiters and go), with `\label{...}` lifted into `anchor_id`; `$..$` stays inline as a math run |
+| `\includegraphics`, `\epsfig`, `\psfig`, `\epsfbox`, `\epsffile` | `ImageBlock`, path verbatim; `\footnote`/`\footnotetext`/`\marginpar` `FOOTNOTE` blocks |
+| floats and their captions | a `\caption` or `\captionof` belongs to a picture or table of its float, wherever it stands: a `CAPTION` block right after the picture, or `TableStart.caption`. What a macro of the document makes there counts like what is written there, but for a caption a macro makes inside a `longtable`, which is a `CAPTION` block after the table. A picture in a footnote, a margin note, a heading or a caption is part of that text and takes no caption. Where there are as many numbered captions as items, they go together in order. Otherwise each goes to the item it stands at, below it or above it as the first one does, and those behind the last item to that one, except a `\caption*` below items whose captions stand above. Captions that stand together, or a single one, go to the first item. A `minipage` with a caption of its own leaves the captions outside it to the other items. A picture takes the first caption it gets, a numbered one before a `\caption*` where every item has a numbered one or all captions go to the first item, and a table joins them. The caption of a numbered part (`subfigure`, `subtable`, `\subfloat`, `\subcaptionbox`) is a `CAPTION` block with `role: "subfigure"` right before its picture; a `minipage` or `center` in a float is no part. A float that shows only the other kind counts as that kind, unless each kind has a caption of its own; where both are, a `\captionof` goes to the kind it states. A caption nothing takes is a `CAPTION` block with `role: "figure"` or `"table"`, or the other type a `\captionof` states, bound to nothing, where the source has it |
 | `quote`/`quotation`/`verse` | `BLOCK_LABEL_QUOTE` paragraphs, nesting carried as `quote_depth` |
 | layout wrappers (`minipage`, `subfigure`, `subtable`, `wrapfigure`, `wraptable`, `adjustbox`, `adjustwidth`, `multicols`, `columns`, `column`, `spacing`, `otherlanguage`, `algorithmic`) | layout options consumed without leaking text; body flattened with zero unmapped-environment warnings |
-| `abstract`, theorems, `proof`, `thebibliography` | an `Abstract` header with `role: "abstract"`, a `Theorem.`-style lead paragraph with the environment as `role` (`Theorem.` bold, `Proof.` italic, optional note kept), a `References` header plus one list item per `\bibitem`, its key the item's `anchor_id` |
-| unknown environments | descended into, one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` per environment name |
+| `abstract`, theorems, `proof`, `thebibliography` | an `Abstract` header with `role: "abstract"`, a `Theorem.`-style lead paragraph (for an environment a `\newtheorem` declares, with its title) with the environment as `role` (`Theorem.` bold, `Proof.` italic, optional note kept), a `References` header plus one list item per `\bibitem`, its key the item's `anchor_id` |
+| unknown environments | descended into, as a list when the body has `\item`s and with the note of `[note]` kept, one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` per environment name |
 | `\input`/`\include` | never read (diskless); one aggregated warning names the refusal |
 
 Custom `\newcommand`, `\renewcommand`, `\providecommand` (`0..=9` arguments,
@@ -222,12 +224,25 @@ source substitution, per-macro cycle protection (stopping recursive loops at
 one pass), and one byte budget of expanded bytes (four times the input, at
 least 1 MiB); past the budget, later uses stay unexpanded with one
 aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT`. Groups and environments nested
-deeper than 128 levels read as plain text with the same warning, so no input
-can exhaust the reader's stack. Delimited `\def` forms stay unexpanded. Also
+deeper than 128 levels read as plain text with the same warning, and no macro
+expands below that depth, so no input can exhaust the reader's stack. Delimited `\def` forms stay unexpanded. Also
 deliberate: theorem lead-ins are plain text with a `role` and a bold or
 italic span, never markdown-in-a-string; `\bibliography{file}` is consumed
 silently rather than leaking its filename as text; no `source_line` (the
 reader is not line-oriented and inventing lines would be guessing).
+
+Every macro that prints nothing (definitions, spacing, counters, page
+styles, `\index`, `\looseness=-1`) has an exact argument list, so the group
+or bracket after it stays text. A box (`\makebox`, `\parbox`,
+`\resizebox`, `\scalebox`, `\raisebox`, ...) prints its last argument and
+loses its geometry. `---`, `--`, ` `` ` and `''` are the dash or quote LaTeX
+prints, except in `\texttt`, code, URLs, DOIs, keys and paths. `&` outside a
+table is text. `\iffalse` text is not read, up to the `\fi` that
+matches it: tests that take their branches as arguments (`\ifthenelse`,
+`\ifdef`) open nothing, nor does a `\newif`. When an unknown `\if...` leaves
+one `\fi` too few, only known conditionals count. A macro or
+`\newenvironment` of the document that opens or closes a formula or another
+environment (`\be` for `\begin{equation}`) is written out before the parse.
 
 Accent macros produce the accented letter: `\"o`, `\c{c}` and `\'{\i}` are
 `ö`, `ç` and `í`, composed to the single code point Unicode has for the pair
@@ -381,8 +396,9 @@ Carried across from the typed wire, into slots the schema already had:
   picture's `captions` reference: an HTML `figcaption` or `alt` text, an
   AsciiDoc `.Title` before its `image::`, a LaTeX `\caption` next to its
   `\includegraphics`. Any other item in between breaks the adjacency and
-  the caption stays a free-standing `CAPTION` item, and so does one with a
-  `role`, which names a figure and not a picture. A table's caption
+  the caption stays a free-standing `CAPTION` item. A caption with a `role`
+  states more than its position: `subfigure` binds to the next picture only,
+  any other role to none. A table's caption
   never waits here; `TableStart` carries it and the table owns it.
 - A block's `admonition` becomes `TextItemBase.admonition_kind`, lower-cased.
 - A list item's `task_state` becomes its label:

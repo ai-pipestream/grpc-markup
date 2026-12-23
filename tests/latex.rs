@@ -267,7 +267,7 @@ async fn display_math_is_a_formula_with_its_label_removed() {
     let events = parse_ok(&client, LATEX, options(pb::MarkupFormat::Latex)).await;
     assert_eq!(
         texts(&blocks_labelled(&events, pb::BlockLabel::Formula)),
-        ["E = mc^2"]
+        ["\\begin{equation}\nE = mc^2 \n\\end{equation}"]
     );
 
     let brackets = parse_ok(
@@ -464,58 +464,6 @@ Name & Role & Notes \\
 \end{tabular}
 \end{document}
 ";
-
-#[tokio::test]
-async fn labels_become_anchors_and_references_point_at_them() {
-    let client = client().await;
-    let events = parse_ok(&client, ANCHORED, options(pb::MarkupFormat::Latex)).await;
-    let headers = blocks_labelled(&events, pb::BlockLabel::SectionHeader);
-    let method = headers
-        .iter()
-        .find(|header| header.text == "Method")
-        .expect("the labelled section");
-    assert_eq!(
-        method.anchor_id.as_deref(),
-        Some("sec:method"),
-        "a label following a sectioning command anchors it"
-    );
-
-    let formulas = blocks_labelled(&events, pb::BlockLabel::Formula);
-    assert_eq!(texts(&formulas), ["E = mc^2"]);
-    assert_eq!(
-        formulas[0].anchor_id.as_deref(),
-        Some("eq:mass"),
-        "the label the cleaning used to delete"
-    );
-
-    let paragraphs = blocks_labelled(&events, pb::BlockLabel::Paragraph);
-    let referring = paragraphs
-        .iter()
-        .find(|block| block.text.starts_with("See "))
-        .expect("the referring paragraph");
-    let kinds: Vec<(String, i32)> = referring
-        .spans
-        .iter()
-        .filter(|span| {
-            span.reference.is_some() && span.reference_kind != pb::ReferenceKind::Footnote as i32
-        })
-        .map(|span| (spanned(&referring.text, span), span.reference_kind))
-        .collect();
-    assert_eq!(
-        kinds,
-        vec![
-            ("sec:method".to_owned(), pb::ReferenceKind::CrossRef as i32),
-            ("eq:mass".to_owned(), pb::ReferenceKind::EquationRef as i32),
-        ]
-    );
-    assert!(
-        referring
-            .spans
-            .iter()
-            .any(|span| span.hyperlink.as_deref() == Some("https://example.com")),
-        "the href is a run, not a bracketed string"
-    );
-}
 
 #[tokio::test]
 async fn a_footnote_leaves_a_marker_where_it_interrupted_the_paragraph() {

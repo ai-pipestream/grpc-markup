@@ -351,7 +351,7 @@ impl DocumentFold {
     /// `MarkupInfo` names the document and the format that mapped it.
     fn on_info(&mut self, info: &pb::MarkupInfo) {
         let format = pb::MarkupFormat::try_from(info.format).unwrap_or_default();
-        self.spans_stay_in_table = format == pb::MarkupFormat::Html;
+        self.spans_stay_in_table = table::ends_spans_in_table(format);
         let model = model_name(format);
         if !model.is_empty() {
             self.source.model = Some(model.to_owned());

@@ -405,6 +405,12 @@ fn heads_columns(row: &pb::TableRow) -> bool {
     row.is_header || row.cells.iter().all(|cell| cell.is_header)
 }
 
+/// Whether the reader of a format ends every span inside its table, so that a
+/// span past the last row sent stands for rows without cells.
+pub(super) fn ends_spans_in_table(format: pb::MarkupFormat) -> bool {
+    matches!(format, pb::MarkupFormat::Html | pb::MarkupFormat::Latex)
+}
+
 /// A wire cell as the Document cell the source asked for: its row is the
 /// row's place among the rows kept, its column the one the wire placed it
 /// at, its spans as declared. [`dense_table_data`] settles the ask against

@@ -2,20 +2,25 @@
 
 //! Structural walk over LaTeX AST nodes emitting gRPC stream events.
 
-use crate::parse::{Block, Cancel, Emitter, Image, ParseError};
+use std::collections::HashMap;
+
+use crate::parse::{Block, Emitter, Image, ParseError};
 use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
 
-use super::flatten::{clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_nodes};
-use super::macros::{Flattened, Macros};
-use super::parser::{Node, Parser};
-use super::table::emit_tabular;
+use super::flatten::{
+    clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_name, flatten_nodes,
+};
+use super::float::{Float, is_sub_float, label_in, stated_kind, stated_type};
+use super::macros::{Flattened, Macros, scan_balanced_brace};
+use super::parser::{CODE_WITH_COMMANDS, Node};
+use super::shows::Shows;
 use super::vocab::{
-    HEADINGS, MATH_ENVS, THEOREM_ENVS, is_paragraph_break, is_structural, layout_env_spec,
+    HEADINGS, MATH_ENVS, TABULAR_ENVS, THEOREM_ENVS, VERBATIM_ENVS, float_env, front_matter_role,
+    is_paragraph_break, is_picture, is_structural, layout_env_spec, takes_a_name,
 };
 
-/// The counter of each enumerate level; LaTeX allows four levels.
-const ENUMERATE_COUNTERS: [&str; 4] = ["enumi", "enumii", "enumiii", "enumiv"];
+mod list;
 
 /// What the surrounding structure makes of a flushed text run.
 #[derive(Clone, Default)]
@@ -38,22 +43,28 @@ pub(super) struct Walk<'w, 'e> {
     /// A `\label` seen inside running text, waiting for the block that
     /// text becomes.
     pub(super) pending_anchor: Option<String>,
-    /// The `\label` of the float being walked. A `figure` or `table`
-    /// environment's label names the float itself, not the caption that
-    /// happens to sit beside it, so it waits for the picture or the table
-    /// rather than being claimed by the block before it.
-    pub(super) float_anchor: Option<String>,
+    /// The floats being walked, outermost first. A caption and a label
+    /// name the float itself, so they wait here for its picture or table.
+    pub(super) floats: Vec<Float>,
     /// Nesting depth of the enumerate being walked, 0 outside any.
     pub(super) enumerate_depth: u32,
     /// Last printed number of the most recent enumerate at each level,
     /// which enumitem's `resume` continues.
     pub(super) enumerate_last: [i64; 4],
+    /// Last printed number of each enumitem series, by name.
+    pub(super) enumerate_series: HashMap<String, i64>,
 }
 
 impl Walk<'_, '_> {
     /// Process a node run: buffer inline content, flush at block boundaries.
     pub(super) fn nodes(&mut self, nodes: &[Node], ctx: &Ctx) -> Result<(), ParseError> {
+        self.nodes_after("", nodes, ctx)
+    }
+
+    /// [`Self::nodes`] with `lead` as the first text.
+    fn nodes_after(&mut self, lead: &str, nodes: &[Node], ctx: &Ctx) -> Result<(), ParseError> {
         let mut buffer = Inline::default();
+        buffer.push(lead);
         self.walk_nodes_into(nodes, ctx, &mut buffer)?;
         self.flush(&mut buffer, ctx)?;
         self.emit_flattened_notes()
@@ -65,16 +76,28 @@ impl Walk<'_, '_> {
         ctx: &Ctx,
         buffer: &mut Inline,
     ) -> Result<(), ParseError> {
+        self.macros.level.set(self.macros.level.get() + 1);
+        let result = self.walk_list(nodes, ctx, buffer);
+        self.macros.level.set(self.macros.level.get() - 1);
+        result
+    }
+
+    fn walk_list(
+        &mut self,
+        nodes: &[Node],
+        ctx: &Ctx,
+        buffer: &mut Inline,
+    ) -> Result<(), ParseError> {
         let mut claimed: Option<usize> = None;
         for (index, node) in nodes.iter().enumerate() {
             match node {
-                Node::Text(text) => {
+                Node::Text(text) | Node::Cells(text) => {
                     let mut parts = text.split("\n\n");
                     if let Some(first) = parts.next() {
                         buffer.push(first);
                     }
                     for part in parts {
-                        self.flush(buffer, ctx)?;
+                        self.end_paragraph(buffer, ctx)?;
                         buffer.push(part);
                     }
                 }
@@ -106,6 +129,7 @@ impl Walk<'_, '_> {
                     opt2,
                     args,
                     raw_args,
+                    ..
                 } => self.walk_macro_node(
                     nodes,
                     index,
@@ -124,9 +148,15 @@ impl Walk<'_, '_> {
                     arg,
                     raw,
                     body,
+                    shows,
                 } => {
                     self.flush(buffer, ctx)?;
-                    self.environment(name, opt.as_deref(), arg.as_deref(), raw, body, ctx)?;
+                    let kind = float_env(name.trim_end_matches('*'));
+                    if let Some((kind, scope)) = kind {
+                        self.float(kind, scope, *shows, body, ctx)?;
+                    } else {
+                        self.environment(name, opt.as_deref(), arg.as_deref(), raw, body, ctx)?;
+                    }
                     self.emit_flattened_notes()?;
                 }
             }
@@ -150,9 +180,7 @@ impl Walk<'_, '_> {
     ) -> Result<(), ParseError> {
         if self.macros.overrides(name) {
             if let Some(expanded) = self.macros.enter_expansion(name, raw_args) {
-                let sub_nodes =
-                    Parser::with_custom(&expanded, Cancel::default(), &self.macros.defs)
-                        .nodes(None);
+                let sub_nodes = self.macros.parse_expansion(&expanded);
                 let res = self.walk_nodes_into(&sub_nodes, ctx, buffer);
                 self.macros.exit_expansion(name);
                 res?;
@@ -164,21 +192,31 @@ impl Walk<'_, '_> {
         }
         if name == "label" {
             if *claimed != Some(index)
+                && !self.macros.is_claimed(args)
                 && let Some(key) = label_key(args, &self.macros)
             {
                 self.pending_anchor = Some(key);
             }
             return Ok(());
         }
+        if matches!(name, "caption" | "captionof") && self.macros.is_claimed(args) {
+            return self.step_over_caption(args, buffer, ctx);
+        }
         if is_paragraph_break(name) {
-            // With no text to end, TeX ignores the break, and a label
-            // before it still belongs to the text that follows.
-            if !buffer.is_empty() {
-                self.flush(buffer, ctx)?;
-            }
-            return Ok(());
+            return self.end_paragraph(buffer, ctx);
         }
         if name == "setcounter" {
+            return Ok(());
+        }
+        if is_sub_float(name) {
+            self.flush(buffer, ctx)?;
+            self.sub_float(name, opt, args, ctx)?;
+            return self.emit_flattened_notes();
+        }
+        if name == "email" && !buffer.is_empty() {
+            // An address in a sentence, not the front matter.
+            args.iter()
+                .for_each(|arg| flatten_into(arg, &self.macros, 0, buffer));
             return Ok(());
         }
         if is_structural(name) {
@@ -195,34 +233,83 @@ impl Walk<'_, '_> {
                 );
                 anchor = Some(key);
             }
+            if name == "footnotetext" {
+                anchor = Some(self.macros.footnote_text_key(opt));
+            }
             self.flush(buffer, ctx)?;
             self.structural(name, opt, args, anchor)?;
             self.emit_flattened_notes()?;
+        } else if let Some(content) = args.last().filter(|content| !text_only(content)) {
+            // A picture or a table in a box or a styled argument.
+            self.flush(buffer, ctx)?;
+            self.nodes(content, ctx)?;
         } else {
             flatten_macro(name, opt, opt2, args, raw_args, &self.macros, 0, buffer);
         }
         Ok(())
     }
 
-    /// Emit each author in an `\author{A \and B}` group, draining any queued
-    /// author footnotes (`\thanks`, `\altaffiliation`) right after each author.
-    pub(super) fn emit_authors(&mut self, author_nodes: &[Node]) -> Result<(), ParseError> {
-        for segment in split_on_and(author_nodes) {
+    /// Emit the parts of a front matter macro, split at `\and`, each as a
+    /// block with its `role`. The footnotes met in a part (`\thanks`,
+    /// `\altaffiliation`) follow it, and a macro of another role inside it,
+    /// such as the `\email` of an institute, gets a block of its own.
+    pub(super) fn front_matter(
+        &mut self,
+        role: &str,
+        opt: Option<&str>,
+        nodes: &[Node],
+    ) -> Result<(), ParseError> {
+        let marker = opt.map(|raw| {
+            let nodes = self.macros.parse(raw);
+            flatten_nodes(&nodes, &self.macros)
+        });
+        let marker = marker.filter(|marker| is_marker(marker));
+        for segment in split_on_and(nodes) {
             let mut inline = Inline::default();
-            flatten_into(segment, &self.macros, 0, &mut inline);
-            let (text, spans) = inline.take();
-            if !text.is_empty() {
-                self.emitter.text_block(Block {
-                    label: pb::BlockLabel::Paragraph,
-                    role: "author".to_owned(),
-                    text,
-                    spans,
-                    ..Block::default()
-                })?;
+            if role != "author"
+                && let Some(marker) = &marker
+            {
+                inline.push(&format!("[{marker}] "));
             }
-            self.emit_flattened_notes()?;
+            for node in segment {
+                match node {
+                    Node::Macro {
+                        name, opt, args, ..
+                    } if front_matter_role(name).is_some() && !self.macros.overrides(name) => {
+                        self.front_matter_block(role, &mut inline)?;
+                        let inner = front_matter_role(name).expect("just matched");
+                        for arg in args {
+                            self.front_matter(inner, opt.as_deref(), arg)?;
+                        }
+                    }
+                    other => {
+                        flatten_into(std::slice::from_ref(other), &self.macros, 0, &mut inline);
+                    }
+                }
+            }
+            if role == "author"
+                && !inline.is_empty()
+                && let Some(marker) = &marker
+            {
+                inline.push(&format!(" [{marker}]"));
+            }
+            self.front_matter_block(role, &mut inline)?;
         }
         Ok(())
+    }
+
+    fn front_matter_block(&mut self, role: &str, inline: &mut Inline) -> Result<(), ParseError> {
+        let (text, spans) = inline.take();
+        if !text.is_empty() {
+            self.emitter.text_block(Block {
+                label: pb::BlockLabel::Paragraph,
+                role: role.to_owned(),
+                text,
+                spans,
+                ..Block::default()
+            })?;
+        }
+        self.emit_flattened_notes()
     }
 
     /// Emit the footnotes and captions the flattener met inside text it
@@ -231,6 +318,10 @@ impl Walk<'_, '_> {
     /// is.
     fn emit_flattened_notes(&mut self) -> Result<(), ParseError> {
         let notes = self.macros.notes.take();
+        self.emit_notes(notes)
+    }
+
+    pub(super) fn emit_notes(&mut self, notes: Vec<Flattened>) -> Result<(), ParseError> {
         for note in notes {
             match note {
                 Flattened::Footnote { key, text } => self.emitter.text_block(Block {
@@ -257,9 +348,22 @@ impl Walk<'_, '_> {
         args: &[Vec<Node>],
         anchor: Option<String>,
     ) -> Result<(), ParseError> {
+        let anchor = anchor.or_else(|| args.last().and_then(|arg| label_in(arg, &self.macros)));
+        if name == "author" || front_matter_role(name).is_some() {
+            let role = front_matter_role(name).unwrap_or(name);
+            return args
+                .iter()
+                .try_for_each(|arg| self.front_matter(role, opt, arg));
+        }
         let arg_text = args
-            .first()
-            .map(|arg| flatten_nodes(arg, &self.macros))
+            .last()
+            .map(|arg| {
+                if takes_a_name(name) {
+                    flatten_name(arg, &self.macros, 0)
+                } else {
+                    flatten_nodes(arg, &self.macros)
+                }
+            })
             .unwrap_or_default();
         if let Some((_, level)) = HEADINGS.iter().find(|(heading, _)| *heading == name) {
             if arg_text.is_empty() {
@@ -275,37 +379,51 @@ impl Walk<'_, '_> {
         }
         match name {
             "title" => self.emit_title(arg_text),
-            "author" => {
-                if let Some(arg) = args.first() {
-                    self.emit_authors(arg)?;
-                }
-                Ok(())
-            }
             "date" if !arg_text.is_empty() => self.emitter.text_block(Block {
                 label: pb::BlockLabel::Paragraph,
                 role: name.to_owned(),
                 text: arg_text,
                 ..Block::default()
             }),
-            "caption" if !arg_text.is_empty() => self.emitter.text_block(Block {
+            "caption" | "captionof" if !arg_text.is_empty() => self.emitter.text_block(Block {
                 label: pb::BlockLabel::Caption,
+                role: match stated_type(name, args, &self.macros) {
+                    Some(stated) if stated_kind(&stated).is_none() => stated,
+                    _ => String::new(),
+                },
                 text: arg_text,
                 anchor_id: anchor,
                 ..Block::default()
             }),
-            "footnote" | "marginpar" if !arg_text.is_empty() => self.emitter.text_block(Block {
-                label: pb::BlockLabel::Footnote,
-                text: arg_text,
-                anchor_id: anchor,
-                ..Block::default()
-            }),
-            "includegraphics" if !arg_text.is_empty() => self.emitter.image(Image {
+            "footnote" | "footnotetext" | "marginpar" if !arg_text.is_empty() => {
+                self.emitter.text_block(Block {
+                    label: pb::BlockLabel::Footnote,
+                    text: arg_text,
+                    anchor_id: anchor,
+                    ..Block::default()
+                })
+            }
+            "includegraphics" if !arg_text.is_empty() => self.float_image(Image {
                 src: arg_text,
                 width: graphics_option(opt, "width"),
                 height: graphics_option(opt, "height"),
-                anchor_id: self.float_anchor.take().or(anchor),
+                anchor_id: anchor,
                 ..Image::default()
             }),
+            _ if is_picture(name) && !arg_text.is_empty() => {
+                // `\epsfig{file=a.eps,width=5cm}` holds path and size in one
+                // argument; the other old forms hold the path alone.
+                let option = |key| graphics_option(Some(&arg_text), key);
+                self.float_image(Image {
+                    src: option("file")
+                        .or_else(|| option("figure"))
+                        .unwrap_or_else(|| arg_text.clone()),
+                    width: option("width"),
+                    height: option("height"),
+                    anchor_id: anchor,
+                    ..Image::default()
+                })
+            }
             "input" | "include" => {
                 self.emitter.warn(
                     pb::WarningCode::UnmappedConstruct,
@@ -356,19 +474,7 @@ impl Walk<'_, '_> {
             return self.nodes(body, ctx);
         }
         match base {
-            "document" | "subequations" | "center" => self.nodes(body, ctx),
-            // A float's `\label` names the float. The label node comes out
-            // of the body so the caption beside it cannot claim it, and the
-            // picture or the table inside takes it instead.
-            "figure" | "figure*" | "table" | "table*" => {
-                let (body, anchor) = take_float_label(body, &self.macros);
-                self.float_anchor = anchor;
-                let result = self.nodes(&body, ctx);
-                // A float with no picture and no table has nothing to
-                // anchor; the key does not leak into the next one.
-                self.float_anchor = None;
-                result
-            }
+            "document" | "subequations" => self.nodes(body, ctx),
             "abstract" => {
                 self.emitter.text_block(Block {
                     label: pb::BlockLabel::SectionHeader,
@@ -379,8 +485,14 @@ impl Walk<'_, '_> {
                 })?;
                 self.nodes(body, ctx)
             }
-            _ if MATH_ENVS.contains(&base) => self.formula(raw, None),
-            _ if THEOREM_ENVS.contains(&base) => {
+            _ if MATH_ENVS.contains(&base) && only_names(raw) => Ok(()),
+            // The body has no other delimiters.
+            "displaymath" | "math" | "dmath" => self.formula(raw, None),
+            // Alignment and numbering are in the name of the environment.
+            _ if MATH_ENVS.contains(&base) => {
+                self.formula(&format!("\\begin{{{name}}}{raw}\\end{{{name}}}"), None)
+            }
+            _ if self.macros.theorems.contains_key(base) || THEOREM_ENVS.contains(&base) => {
                 self.emit_theorem_lead(base, opt, false)?;
                 self.nodes(body, ctx)
             }
@@ -396,11 +508,20 @@ impl Walk<'_, '_> {
                 };
                 self.nodes(body, &quoted)
             }
-            "itemize" => self.list(body, false, None, ctx),
-            "enumerate" => self.list(body, true, opt, ctx),
-            "description" => self.list(body, false, None, ctx),
-            "tabular" => emit_tabular(self.emitter, &self.macros, &mut self.float_anchor, body),
-            "verbatim" | "lstlisting" | "minted" => self.emit_code_env(base, opt, arg, raw),
+            "enumerate" | "compactenum" | "asparaenum" | "inparaenum" => {
+                self.list(body, true, opt, ctx)
+            }
+            "itemize" | "compactitem" | "asparaitem" | "inparaitem" | "description"
+            | "compactdesc" | "asparadesc" | "inparadesc" => self.list(body, false, None, ctx),
+            _ if TABULAR_ENVS.contains(&base) => self.tabular(body),
+            _ if VERBATIM_ENVS.contains(&base) => self.emit_code_env(base, opt, arg, raw),
+            CODE_WITH_COMMANDS => {
+                // What the macros in it make is code too.
+                let outer = self.macros.literal.replace(true);
+                let result = self.nodes(body, ctx);
+                self.macros.literal.set(outer);
+                result
+            }
             "tikzpicture" => self.emit_tikz_env(raw),
             "thebibliography" => {
                 self.emitter.text_block(Block {
@@ -418,6 +539,16 @@ impl Walk<'_, '_> {
                     pb::WarningCode::UnmappedConstruct,
                     &format!("environment `{base}` has no mapping; its body was kept"),
                 );
+                if let Some(note) = opt.filter(|opt| !is_layout_option(opt)) {
+                    let note = self.macros.parse(note);
+                    self.nodes(&note, ctx)?;
+                }
+                if body
+                    .iter()
+                    .any(|node| matches!(node, Node::Macro { name, .. } if name == "item"))
+                {
+                    return self.list(body, false, None, ctx);
+                }
                 self.nodes(body, ctx)
             }
         }
@@ -487,20 +618,23 @@ impl Walk<'_, '_> {
         proof: bool,
     ) -> Result<(), ParseError> {
         let note = opt
-            .map(|raw| {
-                let nodes =
-                    Parser::with_custom(raw, Cancel::default(), &self.macros.defs).nodes(None);
-                flatten_nodes(&nodes, &self.macros)
-            })
+            .map(|raw| flatten_nodes(&self.macros.parse(raw), &self.macros))
             .filter(|text| !text.is_empty());
         let text = if proof {
             match note {
-                Some(note) if note.ends_with('.') => note,
+                Some(note) if ends_in_punctuation(&note) => note,
                 Some(note) => format!("{note}."),
                 None => "Proof.".to_owned(),
             }
         } else {
-            let mut lead = base.to_owned();
+            // The document's own title for the environment, or its name.
+            let title = self
+                .macros
+                .theorems
+                .get(base)
+                .map(|title| flatten_nodes(&self.macros.parse(title), &self.macros))
+                .filter(|title| !title.is_empty());
+            let mut lead = title.unwrap_or_else(|| base.to_owned());
             if let Some(first) = lead.get_mut(..1) {
                 first.make_ascii_uppercase();
             }
@@ -527,144 +661,18 @@ impl Walk<'_, '_> {
         })
     }
 
-    /// An `itemize` / `enumerate` / `description` body: nodes split on
-    /// `\item`, each item's runs flushed as list items.
-    fn list(
-        &mut self,
-        body: &[Node],
-        enumerated: bool,
-        options: Option<&str>,
-        ctx: &Ctx,
-    ) -> Result<(), ParseError> {
-        let depth = ctx.list.map_or(1, |(_, depth)| depth + 1);
-        let (leading, items) = split_list_items(body);
-        let numbers = if enumerated {
-            Some(self.enumerate_numbers(options, &leading, &items))
-        } else {
-            None
-        };
-        let marked = numbers
-            .as_ref()
-            .is_some_and(|numbers| *numbers != (1..).take(numbers.len()).collect::<Vec<i64>>());
-        if enumerated {
-            self.enumerate_depth += 1;
-        }
-        let result = (|| {
-            for (index, item) in items.iter().enumerate() {
-                let marker = marked.then(|| {
-                    let number = numbers.as_ref().expect("enumerated numbers")[index];
-                    format!("{number}.")
-                });
-                let item_ctx = Ctx {
-                    quote: ctx.quote,
-                    list: Some((enumerated, depth)),
-                    marker,
-                };
-                let mut current = Vec::new();
-                if let Some(term) = item.term.as_deref() {
-                    current.push(Node::Text(format!("{}: ", term.trim())));
-                }
-                current.extend(item.nodes.iter().cloned());
-                if !current.is_empty() {
-                    self.nodes(&current, &item_ctx)?;
-                }
-            }
-            if items.is_empty() && !leading.is_empty() {
-                self.nodes(&leading, ctx)?;
-            }
-            Ok(())
-        })();
-        if enumerated {
-            self.enumerate_depth = self.enumerate_depth.saturating_sub(1);
-        }
-        result
-    }
-
-    /// The numbers LaTeX prints for one enumerate, from `start`, `resume`
-    /// and `\setcounter` of this level's counter. The source writes 32-bit
-    /// numbers; counting on from one in 64 bits cannot overflow.
-    fn enumerate_numbers(
-        &mut self,
-        options: Option<&str>,
-        leading: &[Node],
-        items: &[ListItem],
-    ) -> Vec<i64> {
-        let level = self.enumerate_depth.min(3) as usize;
-        let mut counter = enumerate_start(options, self.enumerate_last[level]) - 1;
-        apply_setcounter(
-            leading,
-            ENUMERATE_COUNTERS[level],
-            &mut counter,
-            &self.macros,
-        );
-        let mut numbers = Vec::with_capacity(items.len());
-        for item in items {
-            counter += 1;
-            numbers.push(counter);
-            apply_setcounter(
-                &item.nodes,
-                ENUMERATE_COUNTERS[level],
-                &mut counter,
-                &self.macros,
-            );
-        }
-        self.enumerate_last[level] = counter;
-        numbers
-    }
-
-    /// A `thebibliography` body: one list item per `\bibitem`, its key the
-    /// anchor every `\cite` of that entry resolves to rather than a
-    /// bracketed prefix on the text.
-    fn bibliography(&mut self, body: &[Node]) -> Result<(), ParseError> {
-        let mut current = Inline::default();
-        let mut key: Option<String> = None;
-        let mut in_item = false;
-        for node in body {
-            if !in_item && matches!(node, Node::Group(_)) {
-                // The environment's widest-label argument (`{9}`), not an
-                // entry.
-                continue;
-            }
-            if let Node::Macro { name, args, .. } = node
-                && name == "bibitem"
-            {
-                if in_item {
-                    self.bib_entry(&mut current, key.take())?;
-                }
-                in_item = true;
-                key = args
-                    .first()
-                    .map(|arg| flatten_nodes(arg, &self.macros))
-                    .filter(|key| !key.is_empty());
-                continue;
-            }
-            flatten_into(std::slice::from_ref(node), &self.macros, 0, &mut current);
-        }
-        if in_item {
-            self.bib_entry(&mut current, key)?;
-        }
-        Ok(())
-    }
-
-    /// One bibliography entry, anchored by its `\bibitem` key.
-    fn bib_entry(&mut self, current: &mut Inline, key: Option<String>) -> Result<(), ParseError> {
-        let (text, spans) = current.take();
-        if text.is_empty() {
+    /// End the paragraph at a blank line or `\par`. With no text to end,
+    /// TeX ignores the break, and a label before it still belongs to the
+    /// text that follows.
+    fn end_paragraph(&mut self, buffer: &mut Inline, ctx: &Ctx) -> Result<(), ParseError> {
+        if buffer.is_empty() {
             return Ok(());
         }
-        self.emitter.text_block(Block {
-            label: pb::BlockLabel::ListItem,
-            role: "bibliography".to_owned(),
-            text,
-            list_depth: Some(1),
-            spans,
-            anchor_id: key,
-            ..Block::default()
-        })
+        self.flush(buffer, ctx)
     }
 
     /// Flush the inline buffer as one block, labelled by context.
-    fn flush(&mut self, buffer: &mut Inline, ctx: &Ctx) -> Result<(), ParseError> {
+    pub(super) fn flush(&mut self, buffer: &mut Inline, ctx: &Ctx) -> Result<(), ParseError> {
         let hyperlink = buffer.hyperlink();
         let (text, spans) = buffer.take();
         if text.is_empty() {
@@ -700,8 +708,28 @@ impl Walk<'_, '_> {
                 ..Block::default()
             }
         };
-        self.emitter.text_block(block)
+        self.emitter.text_block(block)?;
+        // A footnote met in this text follows it, not a later one.
+        self.emit_flattened_notes()
     }
+}
+
+/// True for the body of a formula that is blank but for its `\label`s.
+fn only_names(raw: &str) -> bool {
+    let mut rest = raw.trim_start();
+    while let Some(label) = rest.strip_prefix("\\label") {
+        let Some((_, tail)) = scan_balanced_brace(label.trim_start()) else {
+            return false;
+        };
+        rest = tail.trim_start();
+    }
+    rest.is_empty()
+}
+
+/// True for the separators between authors; the capital forms are those of
+/// conference styles.
+fn is_author_break(name: &str) -> bool {
+    matches!(name, "and" | "And" | "AND")
 }
 
 /// Split an `\author{...}` node list on top-level `\and` separators.
@@ -709,7 +737,7 @@ fn split_on_and(nodes: &[Node]) -> Vec<&[Node]> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     for (index, node) in nodes.iter().enumerate() {
-        if matches!(node, Node::Macro { name, .. } if name == "and") {
+        if matches!(node, Node::Macro { name, .. } if is_author_break(name)) {
             segments.push(&nodes[start..index]);
             start = index + 1;
         }
@@ -776,7 +804,7 @@ fn code_environment_language(base: &str, opt: Option<&str>, arg: Option<&str>) -
 }
 
 /// Split `s` on commas outside `{...}` and `[...]`.
-fn split_top_level_commas(s: &str) -> Vec<&str> {
+pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -798,26 +826,22 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-/// Split a float's body from the `\label` that names it.
-///
-/// The label may sit anywhere in the body, and in practice sits after the
-/// caption, which is exactly why it cannot be left there: the caption would
-/// claim it and a `\ref` to the figure would point at its caption text.
-fn take_float_label(body: &[Node], macros: &Macros) -> (Vec<Node>, Option<String>) {
-    let found = body.iter().position(|node| {
-        matches!(node, Node::Macro { name, args, .. }
-            if name == "label" && label_key(args, macros).is_some())
-    });
-    let Some(at) = found else {
-        return (body.to_vec(), None);
-    };
-    let key = match &body[at] {
-        Node::Macro { args, .. } => label_key(args, macros),
-        _ => None,
-    };
-    let mut kept = body.to_vec();
-    kept.remove(at);
-    (kept, key)
+/// True for the marker that ties an author to an affiliation (`1`, `a,b`)
+/// or an ORCID, as opposed to a short form of the name.
+fn is_marker(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_digit())
+        || (!text.is_empty() && text.split(',').all(|part| is_letter(part.trim())))
+}
+
+fn is_letter(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+}
+
+/// True when the bracket of an environment places it (`[htbp]`) or sets
+/// `key=value` options, and is not a note the reader sees.
+fn is_layout_option(opt: &str) -> bool {
+    opt.contains('=') || opt.trim().chars().all(|c| "htbpH!".contains(c))
 }
 
 /// One key of an `\includegraphics` option list, verbatim.
@@ -837,9 +861,9 @@ fn graphics_option(options: Option<&str>, key: &str) -> Option<String> {
 }
 
 /// The `\label` key of a label macro's argument.
-fn label_key(args: &[Vec<Node>], macros: &Macros) -> Option<String> {
+pub(super) fn label_key(args: &[Vec<Node>], macros: &Macros) -> Option<String> {
     args.first()
-        .map(|arg| flatten_nodes(arg, macros))
+        .map(|arg| flatten_name(arg, macros, 0))
         .filter(|key| !key.is_empty())
 }
 
@@ -850,6 +874,9 @@ fn label_after(nodes: &[Node], index: usize, macros: &Macros) -> Option<(String,
     for (at, node) in nodes.iter().enumerate().skip(index + 1) {
         match node {
             Node::Text(text) if text.trim().is_empty() => {}
+            Node::Macro { name, args, .. }
+                if matches!(name.as_str(), "label" | "caption" | "captionof")
+                    && macros.is_claimed(args) => {}
             Node::Macro { name, args, .. } if name == "label" => {
                 return label_key(args, macros).map(|key| (key, at));
             }
@@ -859,118 +886,14 @@ fn label_after(nodes: &[Node], index: usize, macros: &Macros) -> Option<(String,
     None
 }
 
-/// One `\item` of a list, with the optional description term.
-struct ListItem {
-    term: Option<String>,
-    nodes: Vec<Node>,
+/// True when a proof note closes with its own punctuation, quotes aside, so
+/// it gets no full stop. A theorem note is closed by its bracket instead.
+fn ends_in_punctuation(note: &str) -> bool {
+    note.trim_end_matches(['\'', '"', '’', '”', '»'])
+        .ends_with(['.', '!', '?', ':', ';', ',', '…', '。', '！', '？', '：'])
 }
 
-/// Split a list body into the nodes before the first `\item` and the items.
-fn split_list_items(body: &[Node]) -> (Vec<Node>, Vec<ListItem>) {
-    let mut leading = Vec::new();
-    let mut items = Vec::new();
-    let mut current: Option<ListItem> = None;
-    for node in body {
-        if let Node::Macro { name, opt, .. } = node
-            && name == "item"
-        {
-            if let Some(item) = current.take() {
-                items.push(item);
-            }
-            current = Some(ListItem {
-                term: opt.clone(),
-                nodes: Vec::new(),
-            });
-            continue;
-        }
-        if let Some(item) = current.as_mut() {
-            item.nodes.push(node.clone());
-        } else {
-            leading.push(node.clone());
-        }
-    }
-    if let Some(item) = current {
-        items.push(item);
-    }
-    (leading, items)
-}
-
-/// The first number of an enumerate from enumitem `start` / `resume`.
-fn enumerate_start(options: Option<&str>, resume_from: i64) -> i64 {
-    let mut start = 1;
-    let Some(options) = options else {
-        return start;
-    };
-    for entry in split_top_level_commas(options) {
-        let entry = entry.trim();
-        if entry.eq_ignore_ascii_case("resume") || entry.eq_ignore_ascii_case("resume*") {
-            start = resume_from + 1;
-        } else if let Some((key, value)) = entry.split_once('=')
-            && key.trim().eq_ignore_ascii_case("start")
-            && let Some(number) = parse_int(value)
-        {
-            start = i64::from(number);
-        }
-    }
-    start
-}
-
-/// Apply `\setcounter{counter}{N}` found in `nodes` to `value`. Nested
-/// lists keep their own counters and are not descended into.
-fn apply_setcounter(nodes: &[Node], counter: &str, value: &mut i64, macros: &Macros) {
-    for node in nodes {
-        match node {
-            Node::Macro { name, args, .. } if name == "setcounter" => {
-                let Some(which) = args.first().map(|arg| flatten_nodes(arg, macros)) else {
-                    continue;
-                };
-                if which.trim() != counter {
-                    continue;
-                }
-                if let Some(number) = args
-                    .get(1)
-                    .map(|arg| flatten_nodes(arg, macros))
-                    .and_then(|text| parse_int(&text))
-                {
-                    *value = i64::from(number);
-                }
-            }
-            Node::Group(inner) => apply_setcounter(inner, counter, value, macros),
-            Node::Environment { name, body, .. } => {
-                let base = name.trim_end_matches('*');
-                if matches!(base, "enumerate" | "itemize" | "description") {
-                    continue;
-                }
-                apply_setcounter(body, counter, value, macros);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// `text` as an integer, or `None` when it is not a plain integer.
-fn parse_int(text: &str) -> Option<i32> {
-    let text = text.trim().trim_matches(|c| c == '{' || c == '}').trim();
-    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// True when a group holds only inline content, docling's
-/// `_is_text_only_group`.
+/// True when nodes hold only inline content.
 fn text_only(nodes: &[Node]) -> bool {
-    nodes.iter().all(|node| match node {
-        Node::Environment { .. } => false,
-        Node::Group(inner) => text_only(inner),
-        Node::Macro { name, .. } => {
-            !HEADINGS.iter().any(|(heading, _)| *heading == name)
-                && !matches!(
-                    name.as_str(),
-                    "title" | "author" | "caption" | "footnote" | "includegraphics"
-                )
-        }
-        _ => true,
-    })
+    !Shows::any(nodes, Shows::BLOCK)
 }

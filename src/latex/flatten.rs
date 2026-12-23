@@ -7,16 +7,26 @@ use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
 
 use super::macros::{Flattened, Macros, scan_balanced_brace, scan_balanced_bracket};
-use super::parser::{Node, Parser};
+use super::parser::{CODE_WITH_COMMANDS, Node, Parser};
 use super::vocab::{
-    BARE_IGNORED, ESCAPED, GREEDY_IGNORED, INVISIBLE, SPACES, accent_named, accented,
-    citation_kind, is_table_color, is_table_rule, is_text_wrapper, is_word_separator, symbol,
-    wrapper_mark,
+    ASSIGNED, BARE_IGNORED, ESCAPED, INVISIBLE, LITERAL_ARGS, LONGTABLE_MARKS, SPACES, SUB_FLOATS,
+    TABULAR_ENVS, VERBATIM_ENVS, accent_named, accented, box_spec, citation_kind,
+    front_matter_role, ignored_spec, is_table_color, is_table_rule, is_text_wrapper,
+    is_word_separator, symbol, wrapper_mark,
 };
 
 /// Nodes flattened to inline text, with the runs they carry recorded.
 pub(super) fn flatten_nodes(nodes: &[Node], macros: &Macros) -> String {
     flatten_nodes_at(nodes, macros, 0)
+}
+
+/// [`flatten_nodes`] for a key, a path or an address: what a macro of the
+/// document puts in it keeps its dashes and quotes too.
+pub(super) fn flatten_name(nodes: &[Node], macros: &Macros, depth: usize) -> String {
+    let outer = macros.literal.replace(true);
+    let name = flatten_nodes_at(nodes, macros, depth);
+    macros.literal.set(outer);
+    name
 }
 
 /// [`flatten_nodes`] at a given expansion depth.
@@ -27,9 +37,15 @@ pub(super) fn flatten_nodes_at(nodes: &[Node], macros: &Macros, depth: usize) ->
 }
 
 pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
+    macros.level.set(macros.level.get() + 1);
+    flatten_list(nodes, macros, depth, out);
+    macros.level.set(macros.level.get() - 1);
+}
+
+fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
     for node in nodes {
         match node {
-            Node::Text(text) => out.push(text),
+            Node::Text(text) | Node::Cells(text) => out.push(text),
             Node::Group(inner) => flatten_into(inner, macros, depth, out),
             Node::Math { text, .. } => {
                 let expanded = expand_math_raw(text, macros);
@@ -38,11 +54,29 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                     Mark::style(pb::SpanStyle::Math).with_raw(&expanded),
                 );
             }
-            Node::Environment { name, body, .. } => {
-                if name.trim_end_matches('*') == "tabular" {
-                    flatten_into(tabular_cells(body), macros, depth, out);
+            Node::Environment {
+                name, body, raw, ..
+            } => {
+                let base = name.trim_end_matches('*');
+                if TABULAR_ENVS.contains(&base) {
+                    flatten_table(tabular_cells(body), macros, depth, out);
+                } else if VERBATIM_ENVS.contains(&base) {
+                    // Code in a cell or a note is a run of its text, on lines
+                    // of its own.
+                    out.space();
+                    out.push_marked(raw.trim(), Mark::style(pb::SpanStyle::Code));
+                    out.space();
                 } else {
+                    let is_code = base == CODE_WITH_COMMANDS;
+                    let outer = macros.literal.replace(macros.literal.get() || is_code);
+                    if is_code {
+                        out.space();
+                    }
                     flatten_into(body, macros, depth, out);
+                    if is_code {
+                        out.space();
+                    }
+                    macros.literal.set(outer);
                 }
             }
             Node::Macro {
@@ -51,6 +85,7 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                 opt2,
                 args,
                 raw_args,
+                ..
             } => {
                 flatten_macro(
                     name,
@@ -63,6 +98,22 @@ pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &
                     out,
                 );
             }
+        }
+    }
+}
+
+/// The cells of a table inside other text, as words of that text.
+fn flatten_table(cells: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
+    for node in cells {
+        if let Node::Cells(cells) = node {
+            for (at, text) in cells.split('&').enumerate() {
+                if at > 0 {
+                    out.space();
+                }
+                out.push(text);
+            }
+        } else {
+            flatten_into(std::slice::from_ref(node), macros, depth, out);
         }
     }
 }
@@ -115,15 +166,19 @@ pub(super) fn flatten_macro(
         out.space();
         return;
     }
-    if INVISIBLE.contains(&name) || is_table_rule(name) || is_table_color(name) {
+    if INVISIBLE.contains(&name)
+        || is_table_rule(name)
+        || is_table_color(name)
+        || LONGTABLE_MARKS.contains(&name)
+    {
         return;
     }
     if name == "setcounter" {
         return;
     }
     match name {
-        " " | "\\" => out.space(),
-        "and" => out.push(", "),
+        " " | "\\" | "tabularnewline" => out.space(),
+        "and" | "And" | "AND" => out.push(", "),
         _ if is_text_wrapper(name) => flatten_text_wrapper(name, args, macros, depth, out),
         _ if citation_kind(name).is_some() => {
             flatten_citation(name, opt, opt2, args, macros, depth, out);
@@ -154,8 +209,70 @@ pub(super) fn flatten_macro(
         "footnote" | "marginpar" | "thanks" | "altaffiliation" => {
             flatten_footnote(args, macros, depth, out);
         }
-        "caption" => {
+        "verb" => {
+            let code = raw_args.first().map(String::as_str).unwrap_or("");
+            out.push_marked(code, Mark::style(pb::SpanStyle::Code));
+        }
+        "footnotemark" => {
+            let (key, marker) = match opt.map(str::trim).filter(|n| !n.is_empty()) {
+                Some(number) => (format!("footnote-{number}"), number.to_owned()),
+                None => macros.footnote_key(),
+            };
+            out.push_marked(
+                &marker,
+                Mark::reference(&key, pb::ReferenceKind::Footnote)
+                    .with_style(pb::SpanStyle::Superscript),
+            );
+        }
+        "footnotetext" => {
             if let Some(arg) = args.first() {
+                let text = flatten_nodes_at(arg, macros, depth);
+                if !text.is_empty() {
+                    let key = macros.footnote_text_key(opt);
+                    let note = Flattened::Footnote { key, text };
+                    macros.notes.borrow_mut().push(note);
+                }
+            }
+        }
+        "texorpdfstring" => {
+            if let Some(arg) = args.first() {
+                flatten_into(arg, macros, depth, out);
+            }
+        }
+        _ if LITERAL_ARGS.contains(&name) => {
+            // An argument before it is the language.
+            if let Some(arg) = args.last() {
+                let outer = macros.literal.replace(true);
+                flatten_into(arg, macros, depth, out);
+                macros.literal.set(outer);
+            }
+        }
+        // The arguments before the last are geometry; what follows a front
+        // matter macro inside other text is a word of its own.
+        _ if box_spec(name).is_some() || matches!(name, "multicolumn" | "multirow") => {
+            if let Some(arg) = args.last() {
+                flatten_into(arg, macros, depth, out);
+            }
+        }
+        _ if front_matter_role(name).is_some() || SUB_FLOATS.contains(&name) => {
+            out.space();
+            // `\subfloat[caption]{..}`; the option of `\subcaptionbox` is
+            // for the list of figures.
+            if let Some(caption) = opt
+                && SUB_FLOATS.contains(&name)
+                && name != "subcaptionbox"
+            {
+                flatten_into(&macros.parse(caption), macros, depth, out);
+                out.space();
+            }
+            for arg in args {
+                flatten_into(arg, macros, depth, out);
+                out.space();
+            }
+        }
+        "caption" | "captionof" if macros.is_claimed(args) => {}
+        "caption" | "captionof" => {
+            if let Some(arg) = args.last() {
                 let mut body = Inline::default();
                 flatten_into(arg, macros, depth, &mut body);
                 let text = body.take().0;
@@ -165,7 +282,9 @@ pub(super) fn flatten_macro(
             }
         }
         "label" => {}
-        _ if BARE_IGNORED.contains(&name) || GREEDY_IGNORED.contains(&name) => {}
+        _ if BARE_IGNORED.contains(&name)
+            || ignored_spec(name).is_some()
+            || ASSIGNED.contains(&name) => {}
         _ => flatten_custom_or_unknown(name, args, raw_args, macros, depth, out),
     }
 }
@@ -199,9 +318,14 @@ fn flatten_text_wrapper(
     let Some(arg) = args.first() else { return };
     match wrapper_mark(name) {
         Some(mark) => {
+            // What a macro puts in typewriter text keeps its dashes too.
+            let outer = macros
+                .literal
+                .replace(macros.literal.get() || name == "texttt");
             out.open(mark);
             flatten_into(arg, macros, depth, out);
             out.close();
+            macros.literal.set(outer);
         }
         None => flatten_into(arg, macros, depth, out),
     }
@@ -224,6 +348,10 @@ fn flatten_citation(
             .trim()
             .to_owned()
     };
+    let keys = flatten_name(arg, macros, depth);
+    if keys.trim_matches([',', ' ']).is_empty() {
+        return;
+    }
     let (prenote, postnote) = match (opt, opt2) {
         (Some(pre), Some(post)) => (flatten_note(pre), flatten_note(post)),
         (Some(post), None) => (String::new(), flatten_note(post)),
@@ -233,7 +361,6 @@ fn flatten_citation(
         out.push(&prenote);
         out.push(" ");
     }
-    let keys = flatten_nodes_at(arg, macros, depth);
     let mut emitted = false;
     for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
         if emitted {
@@ -252,7 +379,7 @@ fn flatten_citation(
 
 fn flatten_url(args: &[Vec<Node>], macros: &Macros, depth: usize, out: &mut Inline) {
     if let Some(arg) = args.first() {
-        let url = flatten_nodes_at(arg, macros, depth);
+        let url = flatten_name(arg, macros, depth);
         if !url.is_empty() {
             out.open_link(&url, None);
             out.push(&url);
@@ -262,7 +389,7 @@ fn flatten_url(args: &[Vec<Node>], macros: &Macros, depth: usize, out: &mut Inli
 }
 
 fn flatten_href(args: &[Vec<Node>], macros: &Macros, depth: usize, out: &mut Inline) {
-    let url = args.first().map(|arg| flatten_nodes_at(arg, macros, depth));
+    let url = args.first().map(|arg| flatten_name(arg, macros, depth));
     let display = args.get(1).map(|arg| flatten_nodes_at(arg, macros, depth));
     match (display, url) {
         (Some(display), Some(url)) if !display.is_empty() && !url.is_empty() => {
@@ -305,7 +432,7 @@ fn flatten_custom_or_unknown(
 ) {
     if macros.defs.contains_key(name) {
         if let Some((expanded, _guard)) = macros.try_expand(name, raw_args) {
-            let nodes = Parser::with_custom(&expanded, Cancel::default(), &macros.defs).nodes(None);
+            let nodes = macros.parse_expansion(&expanded);
             flatten_into(&nodes, macros, depth + 1, out);
         }
         for arg in args {
