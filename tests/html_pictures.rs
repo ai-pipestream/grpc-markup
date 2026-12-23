@@ -414,3 +414,40 @@ async fn an_element_without_a_mapping_in_a_caption_is_reported() {
     warned.sort_unstable();
     assert_eq!(warned, ["font", "hr"]);
 }
+
+#[tokio::test]
+async fn only_a_block_parts_the_words_of_a_caption() {
+    let client = client().await;
+    for (caption, expected) in [
+        (
+            "Photo: <span class=author>Ann</span>, 2020",
+            "Photo: Ann, 2020",
+        ),
+        (
+            "<span class=cap>F</span>igure 1<span>.</span> Text",
+            "Figure 1. Text",
+        ),
+        (
+            "Donau<wbr>dampf (<time>2020</time>) <a name=x>n</a>, <font color=red>red</font>.",
+            "Donaudampf (2020) n, red.",
+        ),
+        (
+            "<p>One</p><p>two</p><ul><li>three<li>four</ul>five<hr>six<div>seven</div>eight",
+            "One two three four five six seven eight",
+        ),
+        (
+            "<table><tr><td>a<td>b</table><h3>c</h3><blockquote>d</blockquote>",
+            "a b c d",
+        ),
+    ] {
+        let figure = format!("<figure><img src=a.png><figcaption>{caption}</figcaption></figure>");
+        for html in [
+            figure.clone(),
+            format!("<table><tr><td>{figure}</td></tr></table>"),
+        ] {
+            let events = parse_ok(&client, &html, with_document()).await;
+            let document = document(&events).expect("the fold was requested");
+            assert_eq!(picture_captions(document), [[expected]], "{html}");
+        }
+    }
+}

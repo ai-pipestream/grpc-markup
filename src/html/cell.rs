@@ -9,7 +9,7 @@ use scraper::node::Node;
 use super::table::cell_table;
 use super::{
     CONTAINERS, EMBEDDED, FIGURE, SKIPPED, alt_caption, anchor_of, child_element, figcaptions,
-    first_href, inline_mark, is_caption, language_class, link_mark, own_pictures,
+    first_href, inline_mark, is_caption, language_class, link_mark, own_pictures, stands_apart,
 };
 use crate::parse::Image;
 use crate::proto::v1 as pb;
@@ -557,9 +557,15 @@ fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
         (true, Some(mark)) => inline.open_link_mark(mark),
         (false, Some(mark)) => inline.open(mark),
         (_, None) => {
-            inline.space();
+            // In a caption only a block parts words, as in a paragraph.
+            let parts = text != Text::Caption || stands_apart(&name);
+            if parts {
+                inline.space();
+            }
             cell_runs(element, inline, text);
-            inline.space();
+            if parts {
+                inline.space();
+            }
             return;
         }
     }

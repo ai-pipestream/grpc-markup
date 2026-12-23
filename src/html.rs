@@ -170,6 +170,12 @@ const MAPPED: &[&str] = &[
     "figcaption",
 ];
 
+/// True for an element that is no part of the line around it. One without a
+/// mapping flows into the line.
+fn stands_apart(name: &str) -> bool {
+    name == "hr" || MAPPED.contains(&name) || CONTAINERS.contains(&name)
+}
+
 /// Inline elements whose text flows into the enclosing block unchanged.
 const INLINE: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "ins", "kbd",
