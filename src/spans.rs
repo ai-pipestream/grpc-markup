@@ -26,6 +26,17 @@
 
 use crate::proto::v1 as pb;
 
+/// How many nested runs go on after an [`Inline::cut`]. Each cut repeats
+/// every open run, so without a bound a deep nest cut many times would cost
+/// its depth times the cuts. Real prose nests a handful.
+const MAX_RESUMED_RUNS: usize = 16;
+
+/// How many bytes of text the copies of one run may add up to when an
+/// [`Inline::cut`] repeats it. A link with a destination of a few hundred
+/// bytes goes on over hundreds of cuts; one of a hundred kilobytes is not
+/// written out again.
+pub const MAX_RESUMED_BYTES: usize = 64 * 1024;
+
 /// What one open run carries, before its offsets are known.
 #[derive(Debug, Clone)]
 pub struct Mark {
@@ -135,7 +146,34 @@ impl Mark {
             && self.style_name.is_none()
             && self.annotation.is_none()
     }
+
+    /// The bytes of text a copy of the mark holds.
+    fn text_len(&self) -> usize {
+        [
+            &self.hyperlink,
+            &self.link_title,
+            &self.anchor_id,
+            &self.reference,
+            &self.raw,
+            &self.font_family,
+            &self.color,
+            &self.language,
+            &self.style_name,
+            &self.annotation,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum()
+    }
 }
+
+/// What no space follows. Quotation marks that open in one language and close
+/// in another are in neither list.
+const OPENING: &str = "([{„¿¡（［｛「『【〈《";
+
+/// What no space comes before.
+const CLOSING: &str = ",.;:!?)]}%…’，．；：！？、。）］｝」』】〉》";
 
 /// One inline text being flattened, with the runs recorded.
 #[derive(Debug, Default)]
@@ -146,9 +184,14 @@ pub struct Inline {
     chars: u32,
     /// A collapsed whitespace run waiting for the next visible character.
     pending_space: bool,
+    /// A picture stood here, waiting for the text that follows it.
+    parted: bool,
     /// Open marks, innermost last, each with the offset it started at once
     /// a character has landed inside it.
     open: Vec<(Mark, Option<u32>)>,
+    /// The bytes the copies of each open mark hold so far, by its place in
+    /// `open`; marks no cut has met have no entry.
+    resumed: Vec<usize>,
     /// Closed runs, in close order; [`Inline::take`] puts them in start
     /// order.
     spans: Vec<pb::InlineSpan>,
@@ -168,6 +211,12 @@ pub struct Inline {
 impl Inline {
     /// Append inline text, collapsing runs of whitespace to one space.
     pub fn push(&mut self, text: &str) {
+        if self.parted
+            && let Some(next) = text.chars().next()
+        {
+            self.parted = false;
+            self.pending_space |= !CLOSING.contains(next);
+        }
         if self.open_links == 0 && !text.trim().is_empty() {
             self.outside = true;
         }
@@ -196,6 +245,7 @@ impl Inline {
     /// bookkeeping is the same, which is the point of it being here rather
     /// than a second flattener in the fold.
     pub fn push_verbatim(&mut self, text: &str) {
+        self.parted &= text.is_empty();
         if self.open_links == 0 && !text.trim().is_empty() {
             self.outside = true;
         }
@@ -217,6 +267,12 @@ impl Inline {
     /// Record a word break: a soft or hard line break, an element boundary.
     pub fn space(&mut self) {
         self.pending_space = !self.buf.is_empty();
+    }
+
+    /// Record that a picture stands here. It parts the text on its two sides,
+    /// but leaves no space behind what opens or before what closes.
+    pub fn part(&mut self) {
+        self.parted = self.buf.ends_with(|last: char| !OPENING.contains(last));
     }
 
     /// True when nothing visible has been pushed yet: whitespace and line
@@ -261,6 +317,7 @@ impl Inline {
         let Some((mark, start)) = self.open.pop() else {
             return;
         };
+        self.resumed.truncate(self.open.len());
         if mark.is_silent() {
             return;
         }
@@ -339,8 +396,10 @@ impl Inline {
     /// where two runs start together. The flattener is empty afterwards.
     pub fn take(&mut self) -> (String, Vec<pb::InlineSpan>) {
         self.pending_space = false;
+        self.parted = false;
         self.chars = 0;
         self.open.clear();
+        self.resumed.clear();
         let visible = std::mem::take(&mut self.visible);
         let mut spans = std::mem::take(&mut self.spans);
         let buf = std::mem::take(&mut self.buf);
@@ -355,6 +414,39 @@ impl Inline {
         (buf, spans)
     }
 
+    /// [`take`](Self::take) in the middle of the source's runs: a run that is
+    /// still open covers the text so far, and goes on over the text after it.
+    /// Of more than [`MAX_RESUMED_RUNS`] open runs the inner ones end here,
+    /// and so does a run whose copies reach [`MAX_RESUMED_BYTES`].
+    pub fn cut(&mut self) -> (String, Vec<pb::InlineSpan>) {
+        let mut open = std::mem::take(&mut self.open);
+        let mut resumed = std::mem::take(&mut self.resumed);
+        resumed.resize(open.len(), 0);
+        for ((mark, start), copied) in open.iter_mut().zip(&mut resumed).rev() {
+            if let Some(start) = start.take()
+                && !mark.is_silent()
+            {
+                *copied += mark.text_len();
+                let span = if *copied > MAX_RESUMED_BYTES {
+                    std::mem::take(mark)
+                } else {
+                    mark.clone()
+                };
+                self.spans.push(Self::finished(start, self.chars, span));
+                // The anchor is where the run begins.
+                mark.anchor_id = None;
+            }
+        }
+        // The source still closes every one of them, so they stay stacked.
+        for (mark, _) in open.iter_mut().skip(MAX_RESUMED_RUNS) {
+            *mark = Mark::default();
+        }
+        let taken = self.take();
+        self.open = open;
+        self.resumed = resumed;
+        taken
+    }
+
     /// Take the buffer and its runs verbatim, keeping whitespace-only text.
     ///
     /// WebVTT cue text preserves leading, trailing, and standalone whitespace
@@ -362,8 +454,10 @@ impl Inline {
     /// whitespace alone means an empty paragraph.
     pub fn take_verbatim(&mut self) -> (String, Vec<pb::InlineSpan>) {
         self.pending_space = false;
+        self.parted = false;
         self.chars = 0;
         self.open.clear();
+        self.resumed.clear();
         let _ = std::mem::take(&mut self.visible);
         let mut spans = std::mem::take(&mut self.spans);
         let buf = std::mem::take(&mut self.buf);
@@ -462,6 +556,41 @@ mod tests {
         let (text, spans) = inline.take();
         assert_eq!(text, "a b");
         assert_eq!(range(&spans[0]), (2, 3), "the collapsed space is not bold");
+    }
+
+    #[test]
+    fn a_run_open_across_a_cut_covers_both_sides_and_anchors_once() {
+        let mut inline = Inline::default();
+        inline.push("a ");
+        inline.open(Mark {
+            anchor_id: Some("x".to_owned()),
+            ..Mark::style(pb::SpanStyle::Bold)
+        });
+        inline.push("b ");
+        let (text, spans) = inline.cut();
+        assert_eq!((text.as_str(), range(&spans[0])), ("a b", (2, 3)));
+        assert_eq!(spans[0].anchor_id.as_deref(), Some("x"));
+        inline.push(" c");
+        inline.close();
+        inline.push(" d");
+        let (text, spans) = inline.take();
+        assert_eq!((text.as_str(), range(&spans[0])), ("c d", (0, 1)));
+        assert_eq!(spans[0].anchor_id, None);
+    }
+
+    #[test]
+    fn a_cut_resumes_a_bounded_number_of_open_runs() {
+        let mut inline = Inline::default();
+        for _ in 0..MAX_RESUMED_RUNS + 5 {
+            inline.open(Mark::style(pb::SpanStyle::Bold));
+        }
+        inline.push("a");
+        assert_eq!(inline.cut().1.len(), MAX_RESUMED_RUNS + 5);
+        inline.push("b");
+        for _ in 0..MAX_RESUMED_RUNS + 5 {
+            inline.close();
+        }
+        assert_eq!(inline.take().1.len(), MAX_RESUMED_RUNS);
     }
 
     #[test]

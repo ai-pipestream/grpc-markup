@@ -23,14 +23,17 @@
 //! Alternative text follows the SVG accessibility mapping: `aria-label`
 //! first, then the element's own `<title>` child, then its `<desc>`; a
 //! `<desc>` not consumed as the name rides as the picture's `title`. An
-//! `<image>` with no text of its own borrows the enclosing `<svg>`'s.
+//! `<image>` with no text of its own borrows the enclosing `<svg>`'s, up to
+//! 64 KiB of copies in all.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use ego_tree::iter::Edge;
 use scraper::ElementRef;
-use scraper::node::Node;
+use scraper::node::{Element, Node};
 
 use crate::parse::Image;
+use crate::spans::MAX_RESUMED_BYTES;
 
 /// The largest serialized inline `<svg>` carried as a `data:` URI, in bytes
 /// of markup before base64 expansion (which adds a third).
@@ -64,7 +67,7 @@ const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 /// Elements that draw something on their own. An `<svg>` made only of
 /// `<defs>`, `<symbol>` or `<use>` is a sprite sheet or a reference into
 /// one, and serializing it alone renders nothing.
-const VECTOR_CONTENT: &[&str] = &[
+pub(crate) const VECTOR_CONTENT: &[&str] = &[
     "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text",
 ];
 
@@ -98,8 +101,12 @@ pub fn svg_pictures(svg: &ElementRef<'_>) -> Vec<Image> {
     if is_decorative_svg(svg) {
         return Vec::new();
     }
+    let mut labels = SharedLabels {
+        own: labels_of(svg).unwrap_or_default(),
+        copied: 0,
+    };
     let images: Vec<Image> = svg_elements(svg, "image")
-        .filter_map(|image| svg_image_picture(svg, &image))
+        .filter_map(|image| svg_image_picture(&image, &mut labels))
         .collect();
     if !images.is_empty() {
         return with_svg_anchor(svg, images);
@@ -133,10 +140,31 @@ fn pixel_length(value: &str) -> Option<f64> {
     number.parse::<f64>().ok().filter(|px| px.is_finite())
 }
 
+/// The `(alt, title)` of an `<svg>`, which the images in it that have none of
+/// their own take.
+struct SharedLabels {
+    own: (String, String),
+    /// The bytes its copies hold so far. A long label around many images
+    /// stops being copied at [`MAX_RESUMED_BYTES`].
+    copied: usize,
+}
+
+impl SharedLabels {
+    fn copy(&mut self) -> (String, String) {
+        let len = self.own.0.len() + self.own.1.len();
+        self.copied += len;
+        if self.copied <= MAX_RESUMED_BYTES || self.copied == len {
+            self.own.clone()
+        } else {
+            Default::default()
+        }
+    }
+}
+
 /// The picture one `<image>` inside an `<svg>` names, when it names one.
-fn svg_image_picture(svg: &ElementRef<'_>, image: &ElementRef<'_>) -> Option<Image> {
+fn svg_image_picture(image: &ElementRef<'_>, labels: &mut SharedLabels) -> Option<Image> {
     let src = href_of(image)?;
-    let (alt, title) = labels_of(image).unwrap_or_else(|| labels_of(svg).unwrap_or_default());
+    let (alt, title) = labels_of(image).unwrap_or_else(|| labels.copy());
     Some(Image {
         src,
         alt,
@@ -167,10 +195,7 @@ fn inline_svg_picture(svg: &ElementRef<'_>) -> Option<Image> {
     if !has_vector_content(svg) {
         return None;
     }
-    let markup = serialize_svg(svg);
-    if markup.len() > INLINE_SVG_MAX_BYTES {
-        return None;
-    }
+    let markup = serialize_svg(svg)?;
     let (alt, title) = labels_of(svg).unwrap_or_default();
     Some(Image {
         src: format!("data:image/svg+xml;base64,{}", BASE64.encode(markup)),
@@ -313,28 +338,52 @@ fn collapse(text: &str) -> String {
 
 /// The `<svg>` subtree as a standalone SVG document body: XML escaping,
 /// every namespace declaration the content needs written on the root and
-/// the author's own declarations dropped in favour of them.
-fn serialize_svg(svg: &ElementRef<'_>) -> String {
+/// the author's own declarations dropped in favour of them. `None` once it
+/// is larger than [`INLINE_SVG_MAX_BYTES`].
+///
+/// The subtree can nest to any depth here, so the walk keeps no stack.
+fn serialize_svg(svg: &ElementRef<'_>) -> Option<String> {
     let mut out = String::new();
-    write_element(&mut out, svg, true);
-    out
+    for edge in svg.traverse() {
+        match edge {
+            Edge::Open(node) => match node.value() {
+                Node::Text(text) => push_escaped(&mut out, text, false),
+                Node::Element(element) => {
+                    let root = (node.id() == svg.id()).then_some(svg);
+                    open_element(&mut out, element, root);
+                }
+                _ => {}
+            },
+            Edge::Close(node) => {
+                if let Node::Element(element) = node.value() {
+                    out.push_str("</");
+                    out.push_str(element.name());
+                    out.push('>');
+                }
+            }
+        }
+        if out.len() > INLINE_SVG_MAX_BYTES {
+            return None;
+        }
+    }
+    Some(out)
 }
 
-fn write_element(out: &mut String, element: &ElementRef<'_>, root: bool) {
-    let name = element.value().name();
+/// The start tag of an element; `root` is the `<svg>` itself.
+fn open_element(out: &mut String, element: &Element, root: Option<&ElementRef<'_>>) {
     out.push('<');
-    out.push_str(name);
-    if root {
+    out.push_str(element.name());
+    if let Some(root) = root {
         out.push_str(" xmlns=\"");
         out.push_str(SVG_NS);
         out.push('"');
-        if uses_namespace(element, XLINK_NS) {
+        if uses_namespace(root, XLINK_NS) {
             out.push_str(" xmlns:xlink=\"");
             out.push_str(XLINK_NS);
             out.push('"');
         }
     }
-    for (attribute, value) in element.value().attrs.iter() {
+    for (attribute, value) in element.attrs.iter() {
         let Some(prefix) = attribute_prefix(&attribute.ns) else {
             continue;
         };
@@ -345,20 +394,6 @@ fn write_element(out: &mut String, element: &ElementRef<'_>, root: bool) {
         push_escaped(out, value, true);
         out.push('"');
     }
-    out.push('>');
-    for child in element.children() {
-        match child.value() {
-            Node::Text(text) => push_escaped(out, text, false),
-            Node::Element(_) => {
-                if let Some(child) = ElementRef::wrap(child) {
-                    write_element(out, &child, false);
-                }
-            }
-            _ => {}
-        }
-    }
-    out.push_str("</");
-    out.push_str(name);
     out.push('>');
 }
 

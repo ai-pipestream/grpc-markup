@@ -29,19 +29,22 @@
 //!   start` attribute). `dl` maps `dt` / `dd` to list
 //!   items with the proto's own `definition-term` role vocabulary.
 //! - `table` streams with `thead` cells and `th` flagged as headers,
-//!   `rowspan` / `colspan` honored through an occupancy grid, the
+//!   `rowspan` / `colspan` honored through an occupancy grid (see
+//!   `table::table_rows` for the rows without cells of their own), the
 //!   `<caption>` element on `TableStart`, `<colgroup>` / `<col>` geometry
 //!   as the table's column specs, and each cell's own `align` / `valign`.
 //!   A cell's text is flattened as always; a *rich* cell — one holding a
-//!   nested table, a list, a heading, a `pre` with inline structure, or
+//!   nested table, a list, a heading, a picture, a `pre` with inline
+//!   structure, or
 //!   `u`/`ins`/`sub`/`sup` formatting — also carries its structure as
 //!   `CellBlock`s on the cell, because no block events may stream between
 //!   a `TableRow` and its `TableEnd`.
 //! - `pre` keeps its text verbatim as `BLOCK_LABEL_CODE` with a
 //!   `language-*` class as the declared language.
 //! - `img` becomes an `ImageBlock` (`src`, `alt`, `title` verbatim, never
-//!   fetched; a `srcset` with no `src` lends its first candidate); a
-//!   `figure`'s `figcaption` follows as a `CAPTION` block. An `<a>` whose
+//!   fetched; a `srcset` with no `src` lends its first candidate), with a
+//!   `CAPTION` block right after it: the `figcaption` for the first image
+//!   of a `figure`, the alternative text for any other. An `<a>` whose
 //!   only content is the image lends the block its `href`, and a caption
 //!   that merely holds links carries the first one's target; the anchor
 //!   text stays inline either way. The other ways a
@@ -55,7 +58,8 @@
 //! - `details` descends and `summary` / `address` keep their name in
 //!   `role`.
 //! - `script`, `style`, `head` content and form controls never become
-//!   text.
+//!   text, and neither does an element the page hides (`hidden`, or an
+//!   inline `display: none` / `visibility: hidden`).
 //!
 //! Warnings: an element with no mapping has its text flattened into the
 //! enclosing block and one `WARNING_CODE_UNMAPPED_CONSTRUCT` aggregated per
@@ -71,7 +75,14 @@ use crate::html_pictures::{embedded_picture, srcset_first_candidate, svg_picture
 use crate::parse::{Block, Cancel, Emitter, Image, ParseError, Table, scalar};
 use crate::proto::v1 as pb;
 use crate::spans::{Inline, Mark};
-use crate::table_spans::{Asked, SpanTracker};
+
+mod cell;
+mod hidden;
+mod table;
+
+use cell::{Text, cell_runs};
+use hidden::drop_hidden;
+use table::{column_specs, table_rows};
 
 /// One aggregated `UNMAPPED_CONSTRUCT` per element name in
 /// [`SKIPPED_WITH_CONTENT`], counting the outermost such elements whose text
@@ -119,6 +130,52 @@ const SKIPPED_WITH_CONTENT: &[&str] = &[
     "noscript", "textarea", "option", "button", "datalist", "video", "audio", "canvas", "iframe",
 ];
 
+/// Elements that place a picture or nothing. The text inside one stands for
+/// the picture, and is not on the page beside it.
+const EMBEDDED: &[&str] = &["svg", "object", "embed"];
+
+/// Elements with a mapping of their own in the walk, besides [`INLINE`] and
+/// [`CONTAINERS`].
+const MAPPED: &[&str] = &[
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "p",
+    "address",
+    "summary",
+    "details",
+    "blockquote",
+    "pre",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "table",
+    "caption",
+    "colgroup",
+    "col",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "img",
+    "br",
+    "figcaption",
+];
+
+/// True for an element that is no part of the line around it. One without a
+/// mapping flows into the line.
+fn stands_apart(name: &str) -> bool {
+    name == "hr" || MAPPED.contains(&name) || CONTAINERS.contains(&name)
+}
+
 /// Inline elements whose text flows into the enclosing block unchanged.
 const INLINE: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "ins", "kbd",
@@ -156,14 +213,26 @@ pub const MAX_ELEMENT_DEPTH: usize = 256;
 /// rather than rejects, and every repair it reports becomes a warning.
 pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut html = parse_document(text, emitter.cancel())?;
+    // Before the hidden ones go: what is skipped anyway is reported as
+    // skipped, hidden or not.
+    report_skipped_content(&html, emitter);
+    let hidden = drop_hidden(&mut html);
+    emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        "hidden HTML elements left out",
+        hidden.elements,
+    );
+    emitter.warn_n(
+        pb::WarningCode::UnmappedConstruct,
+        "a hidden html, head or body element was read as shown",
+        hidden.page,
+    );
     let flattened = flatten_deep_subtrees(&mut html);
     emitter.warn_n(
         pb::WarningCode::UnmappedConstruct,
         &format!("elements nested deeper than {MAX_ELEMENT_DEPTH} levels flattened to their text"),
         flattened,
     );
-
-    report_skipped_content(&html, emitter);
 
     // The tree builder's own error list is the only source of
     // MALFORMED_STRUCTURE: these are repairs html5ever actually made. Two
@@ -209,6 +278,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut walk = Walk {
         emitter,
         title_taken: false,
+        figcaptions: Vec::new(),
         quote_depth: 0,
         in_heading: false,
         buffer: None,
@@ -390,9 +460,12 @@ fn anchor_of(element: &ElementRef<'_>) -> Option<String> {
 }
 
 /// The walk state of one document.
-struct Walk<'w, 'e> {
+struct Walk<'w, 'e, 'd> {
     emitter: &'w mut Emitter<'e>,
     title_taken: bool,
+    /// The captions of the figure being walked, until its first image takes
+    /// them.
+    figcaptions: Vec<ElementRef<'d>>,
     quote_depth: u32,
     /// Whether a heading's subtree is being flattened: a block container
     /// met there is part of the heading's text, not a block of its own.
@@ -401,10 +474,10 @@ struct Walk<'w, 'e> {
     buffer: Option<Inline>,
 }
 
-impl Walk<'_, '_> {
+impl<'d> Walk<'_, '_, 'd> {
     /// Walk the children of a container, flushing loose inline text as
     /// paragraphs at block boundaries — docling's `_walk` in miniature.
-    fn container(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn container(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         for node in element.children() {
             match node.value() {
                 Node::Text(text) => {
@@ -421,7 +494,7 @@ impl Walk<'_, '_> {
     }
 
     /// Dispatch one element.
-    fn element(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn element(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let name_owned = element.value().name().to_ascii_lowercase();
         let name = name_owned.as_str();
         if SKIPPED.contains(&name) {
@@ -535,7 +608,7 @@ impl Walk<'_, '_> {
     /// An inline element: its text flows into the current buffer, and the
     /// run it covers is recorded. A nested block (invalid but common)
     /// flushes and dispatches.
-    fn inline(&mut self, element: &ElementRef<'_>, name: &str) -> Result<(), ParseError> {
+    fn inline(&mut self, element: &ElementRef<'d>, name: &str) -> Result<(), ParseError> {
         // An <a> whose only content is one image is a link on the picture,
         // not on prose: the href rides on the ImageBlock. Text beside the
         // image keeps the link a prose link instead.
@@ -617,7 +690,7 @@ impl Walk<'_, '_> {
         })
     }
 
-    fn heading(&mut self, element: &ElementRef<'_>, name: &str) -> Result<(), ParseError> {
+    fn heading(&mut self, element: &ElementRef<'d>, name: &str) -> Result<(), ParseError> {
         // A heading's text is everything written between its tags, the
         // way a reader sees it: the `<div>`s and `<p>`s a page builder
         // nests inside one (html5ever keeps them there) flatten into the
@@ -647,7 +720,7 @@ impl Walk<'_, '_> {
         })
     }
 
-    fn paragraph(&mut self, element: &ElementRef<'_>, role: &str) -> Result<(), ParseError> {
+    fn paragraph(&mut self, element: &ElementRef<'d>, role: &str) -> Result<(), ParseError> {
         let (text, spans, hyperlink) = self.flatten(element)?;
         if text.is_empty() {
             return Ok(());
@@ -673,7 +746,7 @@ impl Walk<'_, '_> {
     /// contain before the text itself.
     fn flatten(
         &mut self,
-        element: &ElementRef<'_>,
+        element: &ElementRef<'d>,
     ) -> Result<(String, Vec<pb::InlineSpan>, Option<String>), ParseError> {
         let outer = self.buffer.take();
         self.buffer = Some(Inline::default());
@@ -694,7 +767,7 @@ impl Walk<'_, '_> {
         Ok((text, spans, hyperlink))
     }
 
-    fn pre(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn pre(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let raw = text_of(element);
         let text = raw
             .strip_prefix('\n')
@@ -717,7 +790,7 @@ impl Walk<'_, '_> {
 
     fn list(
         &mut self,
-        element: &ElementRef<'_>,
+        element: &ElementRef<'d>,
         ordered: bool,
         depth: u32,
     ) -> Result<(), ParseError> {
@@ -756,7 +829,7 @@ impl Walk<'_, '_> {
     /// One `li`: its inline text is the item, nested blocks follow it.
     fn list_item(
         &mut self,
-        li: &ElementRef<'_>,
+        li: &ElementRef<'d>,
         ordered: bool,
         depth: u32,
         marker: Option<String>,
@@ -851,7 +924,7 @@ impl Walk<'_, '_> {
 
     /// `dl`: terms and descriptions as list items with the proto's own
     /// role vocabulary, descriptions nested one deeper than their term.
-    fn definition_list(&mut self, element: &ElementRef<'_>, depth: u32) -> Result<(), ParseError> {
+    fn definition_list(&mut self, element: &ElementRef<'d>, depth: u32) -> Result<(), ParseError> {
         for child in element.child_elements() {
             let (role, item_depth) = match child.value().name() {
                 "dt" => ("definition-term", depth),
@@ -885,7 +958,7 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    fn table(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
+    fn table(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let caption = child_element(element, "caption")
             .map(|caption| collapse(&text_of(&caption)))
             .filter(|caption| !caption.is_empty());
@@ -896,39 +969,108 @@ impl Walk<'_, '_> {
         })?;
         let source = self.emitter.source().clone();
         for row in table_rows(element, &source) {
-            self.emitter.table_row(row.is_header, row.cells)?;
+            self.emitter
+                .table_row_at(row.row_index, row.is_header, row.cells)?;
         }
         self.emitter.table_end()
     }
 
-    /// `figure`: the image first, its `figcaption` as a following caption
-    /// block, anything else as ordinary content.
-    fn figure(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
-        for child in element.child_elements() {
-            match child.value().name() {
-                "img" => self.image(&child)?,
-                "figcaption" => {
-                    let (text, spans, hyperlink) = self.flatten(&child)?;
-                    if !text.is_empty() {
-                        // A caption that is one link carries it as the
-                        // block's own; a caption that merely holds links
-                        // names the first of them as the picture's target.
-                        // The anchor text stays inline either way.
-                        let hyperlink = hyperlink.or_else(|| first_href(&child));
-                        self.emit(Block {
-                            label: pb::BlockLabel::Caption,
-                            text,
-                            hyperlink,
-                            spans,
-                            anchor_id: anchor_of(&child),
-                            ..Block::default()
-                        })?;
-                    }
-                }
-                _ => self.element(&child)?,
+    /// `figure`: its content in order, with every `figcaption` right after
+    /// the first image wherever the source wrote it, or last when the
+    /// figure holds no image. HTML allows one; a second keeps its text, and
+    /// only the first is the caption of the picture. The others have the role
+    /// `figure`: they caption this figure, never a picture next to it. A
+    /// `figcaption` without text is read as content, for the picture it may
+    /// hold.
+    fn figure(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        let outer = std::mem::replace(&mut self.figcaptions, figcaptions(element));
+        for node in element.children() {
+            if let Node::Text(text) = node.value() {
+                self.buffer.get_or_insert_default().push(text);
+            } else if let Some(child) = ElementRef::wrap(node)
+                && !is_caption(&child)
+            {
+                self.element(&child)?;
             }
         }
-        self.flush()
+        self.flush()?;
+        // No caption waits while these are written: a picture in one of them
+        // is not what the figure around this one captions.
+        let unclaimed = std::mem::take(&mut self.figcaptions);
+        for caption in &unclaimed {
+            self.caption(caption, FIGURE)?;
+        }
+        self.figcaptions = outer;
+        Ok(())
+    }
+
+    /// One `figcaption` as a caption block, all its text in it, by the rule
+    /// a cell has. The pictures in it follow it, because a caption belongs to
+    /// the picture right before it.
+    fn caption(&mut self, element: &ElementRef<'d>, role: &str) -> Result<(), ParseError> {
+        let mut inline = Inline::default();
+        cell_runs(element, &mut inline, Text::Caption);
+        let hyperlink = inline.hyperlink();
+        let (text, spans) = inline.take();
+        // A caption that is one link carries it as the block's own; a
+        // caption that merely holds links names the first of them as the
+        // picture's target. The anchor text stays inline either way.
+        let hyperlink = hyperlink.or_else(|| first_href(element));
+        self.emit(Block {
+            label: pb::BlockLabel::Caption,
+            role: role.to_owned(),
+            text,
+            hyperlink,
+            spans,
+            anchor_id: anchor_of(element),
+            ..Block::default()
+        })?;
+        self.pictures_in(element)
+    }
+
+    /// The pictures inside a caption, each with its alternative text, and a
+    /// warning for each element in it that has no mapping.
+    fn pictures_in(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        for child in element.child_elements() {
+            let name = child.value().name();
+            if SKIPPED.contains(&name) {
+                continue;
+            }
+            if ![INLINE, CONTAINERS, EMBEDDED, MAPPED]
+                .iter()
+                .any(|names| names.contains(&name))
+            {
+                self.emitter.warn(pb::WarningCode::UnmappedConstruct, name);
+            }
+            let href = link_mark(&child).filter(|_| name == "a");
+            if href.is_some() && lone_image(&child).is_some() {
+                self.inline(&child, name)?;
+            } else if name == "img" {
+                self.image(&child)?;
+            } else {
+                let pictures = own_pictures(&child);
+                if pictures.is_empty() && !EMBEDDED.contains(&name) {
+                    self.pictures_in(&child)?;
+                }
+                self.pictures(pictures)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Send one picture and the caption that belongs to it: the waiting
+    /// `figcaption`s, else `alt`.
+    fn picture(&mut self, image: Image, alt: Option<Block>) -> Result<(), ParseError> {
+        self.emitter.image(image)?;
+        let captions = std::mem::take(&mut self.figcaptions);
+        if captions.is_empty() {
+            return alt.map_or(Ok(()), |caption| self.emit(caption));
+        }
+        let roles = std::iter::once("").chain(std::iter::repeat(FIGURE));
+        captions
+            .iter()
+            .zip(roles)
+            .try_for_each(|(caption, role)| self.caption(caption, role))
     }
 
     /// The pictures an element other than `<img>` places, if any. A source
@@ -939,25 +1081,76 @@ impl Walk<'_, '_> {
         if images.peek().is_some() {
             self.flush()?;
         }
-        images.try_for_each(|image| self.emitter.image(image))
+        images.try_for_each(|image| self.picture(image, None))
     }
 
-    fn image(&mut self, element: &ElementRef<'_>) -> Result<(), ParseError> {
-        if let Some(image) = image_block(element) {
-            self.emitter.image(image)?;
-        }
-        Ok(())
+    fn image(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        image_block(element).map_or(Ok(()), |image| {
+            let alt = alt_caption(&image);
+            self.picture(image, alt)
+        })
     }
 
     /// The one image of an `<a>` that holds nothing else: the link belongs
     /// to the picture, so the href rides on the block rather than on a
     /// text run.
-    fn linked_image(&mut self, element: &ElementRef<'_>, href: &str) -> Result<(), ParseError> {
+    fn linked_image(&mut self, element: &ElementRef<'d>, href: &str) -> Result<(), ParseError> {
         if let Some(mut image) = image_block(element) {
             image.hyperlink = Some(href.to_owned());
-            self.emitter.image(image)?;
+            let alt = alt_caption(&image);
+            self.picture(image, alt)?;
         }
         Ok(())
+    }
+}
+
+/// The role of a caption that belongs to a figure and to no picture in it.
+const FIGURE: &str = "figure";
+
+/// The captions a figure declares, those without text left out.
+fn figcaptions<'d>(figure: &ElementRef<'d>) -> Vec<ElementRef<'d>> {
+    figure.child_elements().filter(is_caption).collect()
+}
+
+/// Whether an element is a `figcaption` whose text the fold reads.
+fn is_caption(element: &ElementRef<'_>) -> bool {
+    if element.value().name() != "figcaption" {
+        return false;
+    }
+    let mut stack = vec![**element];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) if !text.trim().is_empty() => return true,
+            Node::Element(element)
+                if !SKIPPED.contains(&element.name()) && !EMBEDDED.contains(&element.name()) =>
+            {
+                stack.extend(node.children());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The caption an `<img>`'s alternative text makes, when it has one.
+fn alt_caption(image: &Image) -> Option<Block> {
+    let text = collapse(&image.alt);
+    (!text.is_empty()).then(|| Block {
+        label: pb::BlockLabel::Caption,
+        text,
+        hyperlink: image.hyperlink.clone(),
+        ..Block::default()
+    })
+}
+
+/// The pictures one element places itself, not those of its children.
+fn own_pictures(element: &ElementRef<'_>) -> Vec<Image> {
+    match element.value().name() {
+        "img" => image_block(element).into_iter().collect(),
+        "svg" => svg_pictures(element).into_iter().collect(),
+        "object" => embedded_picture(element, "data").into_iter().collect(),
+        "embed" => embedded_picture(element, "src").into_iter().collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1040,551 +1233,6 @@ fn first_href(element: &ElementRef<'_>) -> Option<String> {
         }
     }
     None
-}
-
-/// The column geometry a table's `<colgroup>` and `<col>` elements
-/// declare, expanded so index N of the result is column N.
-fn column_specs(table: &ElementRef<'_>) -> Vec<pb::ColumnSpec> {
-    let mut specs = Vec::new();
-    let columns = table
-        .child_elements()
-        .flat_map(|child| match child.value().name() {
-            "colgroup" => child.child_elements().collect::<Vec<_>>(),
-            "col" => vec![child],
-            _ => Vec::new(),
-        })
-        .filter(|column| column.value().name() == "col");
-    for column in columns {
-        let spec = pb::ColumnSpec {
-            align: attr_alignment(&column, "align") as i32,
-            valign: attr_alignment(&column, "valign") as i32,
-            width: column
-                .attr("width")
-                .map(str::trim)
-                .filter(|width| !width.is_empty())
-                .map(str::to_owned),
-        };
-        // `span` repeats one declaration across that many columns.
-        let repeat = column
-            .attr("span")
-            .and_then(|span| span.trim().parse::<usize>().ok())
-            .unwrap_or(1)
-            .clamp(1, 1024);
-        let repeat = repeat.min(MAX_COLUMN_SPECS - specs.len());
-        specs.extend(std::iter::repeat_n(spec, repeat));
-        if specs.len() == MAX_COLUMN_SPECS {
-            break;
-        }
-    }
-    specs
-}
-
-/// One alignment attribute as the wire's own vocabulary.
-fn attr_alignment(element: &ElementRef<'_>, name: &str) -> pb::Alignment {
-    match element
-        .attr(name)
-        .map(|value| value.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("left") => pb::Alignment::Left,
-        Some("center" | "centre") => pb::Alignment::Center,
-        Some("right") => pb::Alignment::Right,
-        Some("justify") => pb::Alignment::Justify,
-        Some("top") => pb::Alignment::Top,
-        Some("middle") => pb::Alignment::Middle,
-        Some("bottom") => pb::Alignment::Bottom,
-        _ => pb::Alignment::Unspecified,
-    }
-}
-
-/// One table cell's text and the runs inside it.
-///
-/// Deliberately not [`Walk::flatten`]: a cell is flattened without emitting
-/// anything, because a block event between a `TableRow` and its `TableEnd`
-/// would break the stream's document order.
-fn cell_inline(cell: &ElementRef<'_>) -> (String, Vec<pb::InlineSpan>) {
-    let mut inline = Inline::default();
-    cell_children(cell, &mut inline);
-    let (text, spans) = inline.take();
-    (text, spans)
-}
-
-/// Walk one cell subtree into a flattener, recording the runs its inline
-/// elements declare and flattening everything else.
-fn cell_children(element: &ElementRef<'_>, inline: &mut Inline) {
-    for node in element.children() {
-        match node.value() {
-            Node::Text(text) => inline.push(text),
-            Node::Element(_) => {
-                let child = ElementRef::wrap(node).expect("an element node wraps");
-                let name = child.value().name().to_ascii_lowercase();
-                if SKIPPED.contains(&name.as_str()) {
-                    continue;
-                }
-                if name == "br" {
-                    inline.push_verbatim("\n");
-                    continue;
-                }
-                let link = (name == "a").then(|| link_mark(&child)).flatten();
-                let mark = link.clone().or_else(|| inline_mark(&child, &name));
-                match (link.is_some(), mark) {
-                    (true, Some(mark)) => inline.open_link_mark(mark),
-                    (false, Some(mark)) => inline.open(mark),
-                    (_, None) => {
-                        // A block inside a cell is a word boundary, not a
-                        // run: its text joins the cell's.
-                        inline.space();
-                        cell_children(&child, inline);
-                        inline.space();
-                        continue;
-                    }
-                }
-                cell_children(&child, inline);
-                if link.is_some() {
-                    inline.close_link();
-                } else {
-                    inline.close();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// The most column specs one table's `<col>` declarations may produce.
-const MAX_COLUMN_SPECS: usize = 16_384;
-
-/// The rows of one `<table>`, in DOM order with `thead`/`tbody`/`tfoot`
-/// unwrapped, header cells and rows flagged, and `rowspan` / `colspan`
-/// applied through an occupancy grid.
-///
-/// `table_ref` stays empty on the result: the emitter stamps the identity
-/// of a streamed table, and a table nested in a cell has no stream
-/// identity of its own.
-fn table_rows(element: &ElementRef<'_>, source: &pb::CollectorSource) -> Vec<pb::TableRow> {
-    let mut rows: Vec<ElementRef<'_>> = Vec::new();
-    for child in element.child_elements() {
-        match child.value().name() {
-            "tr" => rows.push(child),
-            "thead" | "tbody" | "tfoot" => {
-                rows.extend(
-                    child
-                        .child_elements()
-                        .filter(|row| row.value().name() == "tr"),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    // The spans are placed as lanes, so the cost is proportional to the
-    // cells and never to the area a hostile `rowspan` times `colspan`
-    // claims; the table model's own limits are applied there too.
-    let mut tracker = SpanTracker::new(rows.len());
-    let mut out = Vec::new();
-    for (row_index, row) in rows.iter().enumerate() {
-        let row_index = u32::try_from(row_index).unwrap_or(u32::MAX);
-        tracker.begin_row(row_index);
-        let in_head = row
-            .parent()
-            .and_then(ElementRef::wrap)
-            .is_some_and(|parent| parent.value().name() == "thead");
-        let mut cells = Vec::new();
-        let mut all_headers = true;
-        for cell in row.child_elements() {
-            let cell_name = cell.value().name();
-            if cell_name != "td" && cell_name != "th" {
-                continue;
-            }
-            let span = |attr: &str| {
-                cell.attr(attr)
-                    .and_then(|value| value.trim().parse::<u32>().ok())
-                    .unwrap_or(1)
-            };
-            let placed = tracker.place(Asked {
-                column_span: span("colspan"),
-                row_span: span("rowspan"),
-            });
-            let is_header = cell_name == "th" || in_head;
-            all_headers &= is_header;
-            // The flat walk is the cell's text, unchanged; a rich cell's
-            // structure rides beside it on `blocks`.
-            let (text, spans) = cell_inline(&cell);
-            let blocks = if is_rich_cell(&cell) {
-                cell_blocks(&cell, source)
-            } else {
-                Vec::new()
-            };
-            cells.push(pb::TableCell {
-                column_index: placed.column,
-                text,
-                column_span: placed.column_span,
-                row_span: placed.row_span,
-                is_header,
-                spans,
-                align: attr_alignment(&cell, "align") as i32,
-                valign: attr_alignment(&cell, "valign") as i32,
-                blocks,
-            });
-        }
-        tracker.end_row();
-        if cells.is_empty() {
-            continue;
-        }
-        out.push(pb::TableRow {
-            table_ref: String::new(),
-            row_index,
-            is_header: all_headers,
-            cells,
-        });
-    }
-    out
-}
-
-/// Whether a cell is rich: it holds nested block structure (a table, a
-/// list, a heading, a `pre` with inline structure inside it) or the
-/// inline formatting a flat projection cannot say (`u`, `ins`, `sub`,
-/// `sup`). This is docling's rule for when a cell's content becomes a
-/// group of blocks rather than flat text alone.
-fn is_rich_cell(cell: &ElementRef<'_>) -> bool {
-    let mut stack: Vec<ElementRef<'_>> = cell.child_elements().collect();
-    while let Some(element) = stack.pop() {
-        let name = element.value().name();
-        match name {
-            "table" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "u" | "ins"
-            | "sub" | "sup" => return true,
-            // A `pre` is a code block, which flat text carries; one holding
-            // inline elements has structure the flat text cannot say.
-            "pre" if element.child_elements().next().is_some() => return true,
-            _ => stack.extend(element.child_elements()),
-        }
-    }
-    false
-}
-
-/// A rich cell's content as cell blocks: the nested tables, lists,
-/// headings and structured code the flat text flattens away, with the
-/// prose between them as paragraphs.
-///
-/// This is a second, structured walk beside the flat one, and it emits
-/// nothing: no block events may stream between a `TableRow` and its
-/// `TableEnd`, so the blocks ride on the cell itself.
-fn cell_blocks(cell: &ElementRef<'_>, source: &pb::CollectorSource) -> Vec<pb::CellBlock> {
-    let mut walk = CellBlocks::default();
-    walk.children(cell, source);
-    walk.flush(source);
-    walk.blocks
-}
-
-/// The accumulating state of the structured cell walk: the blocks built
-/// so far and the prose collected since the last block boundary.
-#[derive(Default)]
-struct CellBlocks {
-    blocks: Vec<pb::CellBlock>,
-    inline: Inline,
-}
-
-impl CellBlocks {
-    /// One level of a rich cell's content: block elements become blocks,
-    /// everything between them collects as prose.
-    fn children(&mut self, element: &ElementRef<'_>, source: &pb::CollectorSource) {
-        for node in element.children() {
-            match node.value() {
-                Node::Text(text) => self.inline.push(text),
-                Node::Element(_) => {
-                    let child = ElementRef::wrap(node).expect("an element node wraps");
-                    let name = child.value().name().to_ascii_lowercase();
-                    match name.as_str() {
-                        _ if SKIPPED.contains(&name.as_str()) => {}
-                        "table" => {
-                            self.flush(source);
-                            self.blocks.push(pb::CellBlock {
-                                kind: Some(pb::cell_block::Kind::Table(cell_table(&child, source))),
-                            });
-                        }
-                        "ul" => {
-                            self.flush(source);
-                            self.list(&child, false, 1, source);
-                        }
-                        "ol" => {
-                            self.flush(source);
-                            self.list(&child, true, 1, source);
-                        }
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                            self.flush(source);
-                            let mut inline = Inline::default();
-                            cell_runs(&child, &mut inline, false);
-                            let (text, spans) = inline.take();
-                            if !text.is_empty() {
-                                let level = u32::from(name.as_bytes()[1] - b'0');
-                                let mut block = cell_text_block(
-                                    pb::BlockLabel::SectionHeader,
-                                    text,
-                                    spans,
-                                    source,
-                                );
-                                block.level = Some(level);
-                                block.anchor_id = anchor_of(&child);
-                                self.blocks.push(into_cell_text(block));
-                            }
-                        }
-                        "pre" if child.child_elements().next().is_some() => {
-                            self.flush(source);
-                            self.pre(&child, source);
-                        }
-                        "img" => {
-                            self.flush(source);
-                            if let Some(image) = image_block(&child) {
-                                self.blocks.push(cell_image_block(image, source));
-                            }
-                        }
-                        // A container is a boundary, not a block of its
-                        // own: its content joins the cell's sequence.
-                        _ if CONTAINERS.contains(&name.as_str()) => {
-                            self.flush(source);
-                            self.children(&child, source);
-                        }
-                        _ => cell_run_element(&child, &mut self.inline, false),
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// The prose accumulated since the last block, as one paragraph block.
-    fn flush(&mut self, source: &pb::CollectorSource) {
-        if self.inline.is_empty() {
-            return;
-        }
-        let (text, spans) = self.inline.take();
-        if text.is_empty() {
-            return;
-        }
-        self.blocks.push(into_cell_text(cell_text_block(
-            pb::BlockLabel::Paragraph,
-            text,
-            spans,
-            source,
-        )));
-    }
-
-    /// A list inside a rich cell: one list-item block per `li`, a nested
-    /// list following the item it belongs to.
-    fn list(
-        &mut self,
-        list: &ElementRef<'_>,
-        ordered: bool,
-        depth: u32,
-        source: &pb::CollectorSource,
-    ) {
-        // As on the document level: a marker exists only when the source
-        // numbered the list itself.
-        let start: Option<u64> = list
-            .attr("start")
-            .and_then(|start| start.trim().parse().ok())
-            .filter(|_| ordered);
-        let mut counter = start;
-        for child in list.child_elements() {
-            match child.value().name() {
-                "li" => {
-                    let marker = counter.map(|n| format!("{n}."));
-                    if let Some(n) = counter.as_mut() {
-                        *n += 1;
-                    }
-                    self.list_item(&child, ordered, depth, marker, source);
-                }
-                "ul" => self.list(&child, false, depth + 1, source),
-                "ol" => self.list(&child, true, depth + 1, source),
-                // A wrapper around items is transparent.
-                "div" => self.list(&child, ordered, depth, source),
-                // Anything else keeps its text, as a paragraph between
-                // the items around it.
-                _ => {
-                    let mut inline = Inline::default();
-                    cell_run_element(&child, &mut inline, false);
-                    let (text, spans) = inline.take();
-                    if !text.is_empty() {
-                        self.blocks.push(into_cell_text(cell_text_block(
-                            pb::BlockLabel::Paragraph,
-                            text,
-                            spans,
-                            source,
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    /// One `li`: its inline content is the item's text, nested lists
-    /// follow as deeper items.
-    fn list_item(
-        &mut self,
-        li: &ElementRef<'_>,
-        ordered: bool,
-        depth: u32,
-        marker: Option<String>,
-        source: &pb::CollectorSource,
-    ) {
-        let mut inline = Inline::default();
-        let mut nested = Vec::new();
-        for node in li.children() {
-            match node.value() {
-                Node::Text(text) => inline.push(text),
-                Node::Element(_) => {
-                    let child = ElementRef::wrap(node).expect("an element node wraps");
-                    match child.value().name() {
-                        "ul" | "ol" => nested.push(child),
-                        _ => cell_run_element(&child, &mut inline, false),
-                    }
-                }
-                _ => {}
-            }
-        }
-        let (text, spans) = inline.take();
-        if !text.is_empty() {
-            let mut block = cell_text_block(pb::BlockLabel::ListItem, text, spans, source);
-            block.enumerated = ordered;
-            block.marker = marker;
-            block.list_depth = Some(depth);
-            block.anchor_id = anchor_of(li);
-            self.blocks.push(into_cell_text(block));
-        }
-        for child in nested {
-            match child.value().name() {
-                "ul" => self.list(&child, false, depth + 1, source),
-                "ol" => self.list(&child, true, depth + 1, source),
-                _ => {}
-            }
-        }
-    }
-
-    /// A `pre` with inline structure: the text verbatim as a code block,
-    /// every run code-styled, and the inner elements' own runs kept — the
-    /// link inside stays a link rather than the whole becoming a bare
-    /// backticked fragment.
-    fn pre(&mut self, pre: &ElementRef<'_>, source: &pb::CollectorSource) {
-        let mut inline = Inline::default();
-        inline.open(Mark::style(pb::SpanStyle::Code));
-        cell_runs(pre, &mut inline, true);
-        inline.close();
-        let (text, spans) = inline.take();
-        if text.trim().is_empty() {
-            return;
-        }
-        let mut block = cell_text_block(pb::BlockLabel::Code, text, spans, source);
-        block.language = language_class(pre)
-            .or_else(|| child_element(pre, "code").and_then(|code| language_class(&code)));
-        block.anchor_id = anchor_of(pre);
-        self.blocks.push(into_cell_text(block));
-    }
-}
-
-/// One text block of a rich cell, stamped with the parse's provenance.
-/// Its `index` is unused: the cell carrying it is its position.
-fn cell_text_block(
-    label: pb::BlockLabel,
-    text: String,
-    spans: Vec<pb::InlineSpan>,
-    source: &pb::CollectorSource,
-) -> pb::TextBlock {
-    pb::TextBlock {
-        label: label as i32,
-        text,
-        source: Some(source.clone()),
-        spans,
-        ..pb::TextBlock::default()
-    }
-}
-
-/// Wrap a rich cell's text block as a cell block.
-fn into_cell_text(block: pb::TextBlock) -> pb::CellBlock {
-    pb::CellBlock {
-        kind: Some(pb::cell_block::Kind::Text(block)),
-    }
-}
-
-/// One image of a rich cell, as the wire's own image block.
-fn cell_image_block(image: Image, source: &pb::CollectorSource) -> pb::CellBlock {
-    pb::CellBlock {
-        kind: Some(pb::cell_block::Kind::Image(pb::ImageBlock {
-            index: 0,
-            src: image.src,
-            alt: image.alt,
-            title: image.title,
-            source_line: image.source_line,
-            source: Some(source.clone()),
-            anchor_id: image.anchor_id,
-            width: image.width,
-            height: image.height,
-            hyperlink: image.hyperlink,
-        })),
-    }
-}
-
-/// A `<table>` nested in a cell, in the wire's own row shape.
-fn cell_table(table: &ElementRef<'_>, source: &pb::CollectorSource) -> pb::CellTable {
-    let caption = child_element(table, "caption")
-        .map(|caption| collapse(&text_of(&caption)))
-        .filter(|caption| !caption.is_empty());
-    pb::CellTable {
-        rows: table_rows(table, source),
-        caption,
-    }
-}
-
-/// Walk an inline subtree into a cell block's flattener: the same marks
-/// the flat walk records, with `verbatim` keeping the author's spacing
-/// inside `pre`.
-fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, verbatim: bool) {
-    for node in element.children() {
-        match node.value() {
-            Node::Text(text) => {
-                if verbatim {
-                    inline.push_verbatim(text);
-                } else {
-                    inline.push(text);
-                }
-            }
-            Node::Element(_) => {
-                let child = ElementRef::wrap(node).expect("an element node wraps");
-                cell_run_element(&child, inline, verbatim);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// One element's contribution to a cell block's runs: its own mark over
-/// the run it covers, or its text flattened in with word boundaries.
-fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, verbatim: bool) {
-    let name = element.value().name().to_ascii_lowercase();
-    if SKIPPED.contains(&name.as_str()) {
-        return;
-    }
-    if name == "br" {
-        inline.push_verbatim("\n");
-        return;
-    }
-    let link = (name == "a").then(|| link_mark(element)).flatten();
-    let mark = link.clone().or_else(|| inline_mark(element, &name));
-    match (link.is_some(), mark) {
-        (true, Some(mark)) => inline.open_link_mark(mark),
-        (false, Some(mark)) => inline.open(mark),
-        (_, None) => {
-            inline.space();
-            cell_runs(element, inline, verbatim);
-            inline.space();
-            return;
-        }
-    }
-    cell_runs(element, inline, verbatim);
-    if link.is_some() {
-        inline.close_link();
-    } else {
-        inline.close();
-    }
 }
 
 /// The declared code language from a `language-*` or `lang-*` class.

@@ -349,6 +349,8 @@ name = "grpc-markup"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "cssparser",
+ "ego-tree",
  "html5ever",
  "prost",
  "prost-types",

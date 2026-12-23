@@ -136,14 +136,15 @@ scope by construction.
 | `blockquote` | `BLOCK_LABEL_QUOTE` per paragraph, every block inside carrying its `quote_depth` |
 | `ul` / `ol` / `li` | `BLOCK_LABEL_LIST_ITEM` with nesting depth; `enumerated` for `ol`; a marker is written only when the source numbered the list (`ol start`) |
 | `dl` / `dt` / `dd` | list items with the proto's `definition-term` / `definition-description` roles, descriptions one level under their term |
-| `table` (+`thead`/`tbody`/`tfoot`, `caption`, `colspan`/`rowspan`, `colgroup`/`col`) | streamed table with the caption on `TableStart`, the `col` geometry as `columns` (a `span` repeated across the columns it covers), header cells and rows flagged, spans advancing the column index past the cells still spanning down from earlier rows (`colspan` clamped to 1000 and `rowspan` to 65534 and to the rows left, as the HTML table model does, and at most 1024 cells spanning down at once), each cell's own `align`/`valign` and its inline runs; a rich cell (nested table, list, heading, structured `pre`, `u`/`ins`/`sub`/`sup`) also carries its structure as `blocks`: list items stay list-item blocks, headings stay section headers, a nested table stays a `CellTable` |
+| `table` (+`thead`/`tbody`/`tfoot`, `caption`, `colspan`/`rowspan`, `colgroup`/`col`) | streamed table with the caption on `TableStart`, the `col` geometry as `columns` (a `span` repeated across the columns it covers), header cells and rows flagged, spans advancing the column index past the cells still spanning down from earlier rows (`colspan` clamped to 1000 and `rowspan` to 65534 and to the rows left in its row group, `rowspan="0"` meaning all of those, and at most 1024 cells spanning down at once), the first `thead` first and the first `tfoot` last wherever they are written; a `tr` without cells is a row only where a rowspan covers it, which the next `row_index` says by skipping it, or at the end of the table the `row_span` by reaching past the last row; a `tr` of only `th` cells that all span down starts in the next row unless that would move a cell, each cell's own `align`/`valign` and its inline runs; a rich cell (nested table, list, heading, picture, structured `pre`, `u`/`ins`/`sub`/`sup`) also carries its structure as `blocks`: list items stay list-item blocks, headings stay section headers, a nested table stays a `CellTable` |
 | `pre` (+`language-*` class) | `BLOCK_LABEL_CODE`, text verbatim |
-| `img`, `figure`/`figcaption` | `ImageBlock` (`src`/`alt`/`title` verbatim; a `srcset` with no `src` lends its first candidate; an `<a>` whose only content is the image lends it the `href` as `hyperlink`), the figcaption as a following `CAPTION` block carrying the first link it holds |
+| `img`, `figure`/`figcaption` | `ImageBlock` (`src`/`alt`/`title` verbatim; a `srcset` with no `src` lends its first candidate; an `<a>` whose only content is the image lends it the `href` as `hyperlink`), followed by a `CAPTION` block: the `figcaption` for the first image of its `figure`, carrying the first link it holds, and the `alt` text for every other `img` that has one; a second `figcaption`, and that of a figure without an image outside its inner figures, keeps its text as a `CAPTION` block with `role: "figure"`, bound to no picture. A caption holds the text of its `figcaption`, that inside an `svg`, `object` or `embed` left out, and paragraphs, lists, tables and code in it lose their shape; the pictures in it follow it, each with its own `alt` |
 | `picture` | exactly the one `ImageBlock` its `img` fallback names; `source` candidates are never pictures of their own |
-| `svg` | one `ImageBlock` per `image` it holds, `href` preferred over `xlink:href`, the reference verbatim exactly as an `img src`; `aria-label`, the `<title>` child or the `<desc>` as `alt`, an unused `<desc>` as `title`; the `image`'s own `width`/`height`. An `svg` with drawn content and no `image` is one `ImageBlock` whose `src` is the element serialized as a `data:image/svg+xml;base64,` URI, only under a 32 KiB source cap (`html_pictures::INLINE_SVG_MAX_BYTES`). Decorative `svg` (`aria-hidden="true"`, `role="presentation"`/`"none"`, or both `width` and `height` at most 24 px) is nothing, and so is a sprite sheet of `defs`/`use` |
+| `svg` | one `ImageBlock` per `image` it holds, `href` preferred over `xlink:href`, the reference verbatim exactly as an `img src`; `aria-label`, the `<title>` child or the `<desc>` as `alt`, an unused `<desc>` as `title`, those of the `svg` for an `image` without its own until their copies reach 64 KiB; the `image`'s own `width`/`height`. An `svg` with drawn content and no `image` is one `ImageBlock` whose `src` is the element serialized as a `data:image/svg+xml;base64,` URI, only under a 32 KiB source cap (`html_pictures::INLINE_SVG_MAX_BYTES`). Decorative `svg` (`aria-hidden="true"`, `role="presentation"`/`"none"`, or both `width` and `height` at most 24 px) is nothing, and so is a sprite sheet of `defs`/`use` |
 | `object data`, `embed src` | one `ImageBlock` when the `type` is `image/*` (or, with no `type`, the reference has an image extension); `title` as `title`, `aria-label` or the `object`'s fallback text as `alt`; anything else stays dropped |
 | `details` | descended; its `summary` keeps its role |
 | `script`, `style`, `head`, `template`, form controls, media embeds | never text; when a `noscript`, `textarea`, `option`, `button`, `datalist`, `video`, `audio`, `canvas` or `iframe` held text, one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` per element name counts them |
+| an HTML element with `hidden` (not `until-found`) and no inline `display`, or any element with an inline `display: none` or `visibility: hidden` | nothing + one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` counting the outermost ones that held text or a picture. The last valid declaration wins, an `!important` one first. A descendant with `visibility: visible` is kept, and an invisible cell keeps its column. Style sheets are not read. A page often hides itself until its script has run, so on `html`, `head` and `body` the declaration is ignored, with its own warning. What a `head` holds is never shown, so `hidden` on a `title` or a `meta` changes nothing |
 | `br` | a `\n` in the enclosing block's text, cells included |
 | `hr` | nothing + `WARNING_CODE_UNMAPPED_CONSTRUCT` |
 | any element without a mapping | text flattened into the enclosing block + one aggregated `WARNING_CODE_UNMAPPED_CONSTRUCT` per element name |
@@ -155,7 +156,12 @@ missing-doctype complaint excluded, because a body-only fragment is a legal
 input. Deliberately out of scope: browser rendering, bounding boxes,
 form/key-value extraction, checkbox recognition, the `<inline-formula>`
 JATS-ism, and image fetching. A table cell's flat text is unchanged by the
-rich-cell walk: `blocks` ride beside it, never replace it.
+rich-cell walk: `blocks` ride beside it, never replace it. A picture splits
+the prose of a cell where it stands. A heading or a `pre` that stands in a cell or
+in a plain container there stays one block, and its pictures follow it: two
+halves of a title are not two titles. Inside anything else, such as a list
+item, a quotation or `details`, they are prose, and so is a `pre` without
+inline elements, wherever it stands in the cell.
 
 ### 4.3 AsciiDoc (line-oriented)
 
@@ -372,10 +378,11 @@ Carried across from the typed wire, into slots the schema already had:
   and the raw payload behind projected text (an abbreviation's expansion,
   inline math in its source syntax) ride on the span.
 - A `CAPTION` block adjacent to a picture, on either side, becomes that
-  picture's `captions` reference: an HTML `figcaption` beside its image, an
+  picture's `captions` reference: an HTML `figcaption` or `alt` text, an
   AsciiDoc `.Title` before its `image::`, a LaTeX `\caption` next to its
   `\includegraphics`. Any other item in between breaks the adjacency and
-  the caption stays a free-standing `CAPTION` item. A table's caption
+  the caption stays a free-standing `CAPTION` item, and so does one with a
+  `role`, which names a figure and not a picture. A table's caption
   never waits here; `TableStart` carries it and the table owns it.
 - A block's `admonition` becomes `TextItemBase.admonition_kind`, lower-cased.
 - A list item's `task_state` becomes its label:
