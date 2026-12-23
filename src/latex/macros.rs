@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::parse::Cancel;
 
-use super::MAX_ENV_NAME;
 use super::parser::{Node, Parser};
+use super::table::ColumnTypes;
 use super::vocab::{MATH_ENVS, VERBATIM_ENVS, is_structural, is_table_rule};
+use super::{MAX_ENV_NAME, MAX_NESTING};
 
 /// Upper bound in bytes when scanning an optional `[default]` or `[...]`
 /// argument so malformed inputs never trigger quadratic scans.
@@ -73,7 +74,7 @@ pub(super) fn strip_latex_comments(raw: &str) -> String {
 }
 
 /// Advance past ASCII whitespace and `%...\n` line comments.
-fn skip_ws_and_comments(mut rest: &str) -> &str {
+pub(super) fn skip_ws_and_comments(mut rest: &str) -> &str {
     loop {
         let trimmed = rest.trim_start();
         if let Some(comment) = trimmed.strip_prefix('%') {
@@ -301,6 +302,8 @@ pub(super) fn collect_theorems(text: &str) -> HashMap<String, String> {
             break;
         };
         let mut after = skip_ws_and_comments(after);
+        // Go on behind the name, or each name nested in one is read again.
+        rest = after;
         if let Some((_, tail)) = scan_balanced_bracket(after) {
             after = skip_ws_and_comments(tail);
         }
@@ -342,6 +345,9 @@ pub(super) fn inline_delimiters(
         return None;
     }
     let mut out = String::with_capacity(body.len());
+    // What is written out draws on a budget as every expansion does. Past it
+    // the names stay, and the walk expands them within its own.
+    let mut budget = expansion_budget(body.len());
     let mut rest = body;
     while let Some(hit) = rest.find(['\\', '%']) {
         out.push_str(&rest[..hit]);
@@ -356,7 +362,9 @@ pub(super) fn inline_delimiters(
             if matches!(name, "begin" | "end")
                 && let Some((environment, tail)) = environment_name(&rest[1 + letters..])
                 && let Some((begin, end)) = environments.get(environment)
+                && let Some(left) = budget.checked_sub(begin.len() + end.len())
             {
+                budget = left;
                 out.push_str(if name == "begin" { begin } else { end });
                 rest = tail;
                 continue;
@@ -364,7 +372,10 @@ pub(super) fn inline_delimiters(
             // The name in its own definition stays.
             let defined =
                 out.ends_with("command{") || out.ends_with("command") || out.ends_with("def");
-            if let Some(text) = delimiters.get(name).filter(|_| !defined) {
+            if let Some(text) = delimiters.get(name).filter(|_| !defined)
+                && let Some(left) = budget.checked_sub(text.len())
+            {
+                budget = left;
                 out.push_str(text);
                 rest = &rest[1 + letters..];
                 continue;
@@ -442,6 +453,16 @@ fn verbatim_len(text: &str) -> Option<usize> {
     Some(text.find(&end).map_or(text.len(), |at| at + end.len()))
 }
 
+/// Where the code that `close` ends, stops in `text`. It is on one line and
+/// short: a search to the end of a long line for each `\verb` in it would
+/// be quadratic.
+pub(super) fn code_end(text: &str, close: char) -> Option<usize> {
+    let window = (0..=MAX_OPT_BYTES.min(text.len()))
+        .rev()
+        .find(|at| text.is_char_boundary(*at))?;
+    text[..window].split('\n').next()?.find(close)
+}
+
 /// The length of the `\verb|..|` or `\lstinline[..]{..}` that starts at
 /// `text`, on one line.
 fn verb_len(text: &str) -> Option<usize> {
@@ -462,10 +483,8 @@ fn verb_len(text: &str) -> Option<usize> {
     }
     let close = if listing && open == '{' { '}' } else { open };
     let body = &after[open.len_utf8()..];
-    let end = body.find([close, '\n'])?;
-    body[end..]
-        .starts_with(close)
-        .then(|| text.len() - body.len() + end + close.len_utf8())
+    let end = code_end(body, close)?;
+    Some(text.len() - body.len() + end + close.len_utf8())
 }
 
 fn scan_def_commands(
@@ -560,6 +579,18 @@ const MIN_EXPANSION_BUDGET: usize = 1 << 20;
 /// The expansion budget per input byte, past the minimum.
 const EXPANSION_BUDGET_PER_BYTE: usize = 4;
 
+/// How many bytes the macros of an input of this length may expand to.
+fn expansion_budget(input_len: usize) -> usize {
+    input_len
+        .saturating_mul(EXPANSION_BUDGET_PER_BYTE)
+        .max(MIN_EXPANSION_BUDGET)
+}
+
+/// How many lists of nodes may be open around a macro that is still
+/// expanded. Each expansion can nest as deep as the document, so without
+/// this a chain of macros would nest their depths and exhaust the stack.
+const MAX_EXPANSION_LEVEL: usize = MAX_NESTING;
+
 /// Releases an active macro name when expansion returns.
 pub(super) struct ActiveGuard<'a> {
     active: &'a RefCell<HashSet<String>>,
@@ -583,6 +614,10 @@ pub(super) struct Macros {
     active: RefCell<HashSet<String>>,
     /// Expanded bytes still allowed to expand.
     pub(super) budget: Cell<usize>,
+    /// How many lists of nodes are being read, one inside the other.
+    pub(super) level: Cell<usize>,
+    /// The column types the document declares.
+    pub(super) columns: ColumnTypes,
     /// Uses left unexpanded because the budget ran out.
     pub(super) starved: Cell<u64>,
     /// Names the document defines in a form the reader does not expand
@@ -654,11 +689,9 @@ impl Macros {
             theorems: HashMap::new(),
             active: RefCell::default(),
             opaque,
-            budget: Cell::new(
-                input_len
-                    .saturating_mul(EXPANSION_BUDGET_PER_BYTE)
-                    .max(MIN_EXPANSION_BUDGET),
-            ),
+            budget: Cell::new(expansion_budget(input_len)),
+            level: Cell::new(0),
+            columns: HashMap::new(),
             starved: Cell::new(0),
             unmapped: RefCell::default(),
             footnotes: Cell::new(0),
@@ -764,6 +797,10 @@ impl Macros {
         {
             let active = self.active.borrow();
             if active.contains(name) || active.len() >= MAX_MACRO_DEPTH {
+                return None;
+            }
+            if self.level.get() > MAX_EXPANSION_LEVEL {
+                self.starved.set(self.starved.get() + 1);
                 return None;
             }
         }

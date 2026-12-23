@@ -370,3 +370,89 @@ async fn a_longtable_keeps_the_only_head_and_drops_a_foot_the_last_page_replaces
     assert_eq!(table_starts(&events)[0].caption.as_deref(), Some("T"));
     assert_eq!(paragraphs(&events), Vec::<String>::new());
 }
+
+/// The alignment of each column a preamble declares.
+async fn alignments(source: &str) -> Vec<pb::Alignment> {
+    let client = client().await;
+    let events = parse_ok(&client, source, options(pb::MarkupFormat::Latex)).await;
+    table_starts(&events)[0]
+        .columns
+        .iter()
+        .map(pb::ColumnSpec::align)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_column_type_of_the_document_is_what_it_stands_for() {
+    use pb::Alignment::{Center, Justify, Left, Right, Unspecified};
+    let types = r"\newcolumntype{I}{!{\vrule width 1.2pt}}
+\newcolumntype{.}{D{.}{.}{-1}}
+\newcolumntype{Z}{ll}
+\newcolumntype{P}[1]{>{\raggedright}p{#1}}
+\newcolumntype{R}[1]{% ragged
+  >{\raggedleft\arraybackslash}m{#1}}
+\newcolumntype{Y}{>{\centering}X}
+\newcolumntype{A}{AA}";
+    for (preamble, expected) in [
+        ("lIrIc", vec![Left, Right, Center]),
+        ("l.L{2cm}", vec![Left, Unspecified, Left]),
+        ("Zr", vec![Left, Left, Right]),
+        ("P{3cm}cR{1cm}", vec![Justify, Center, Justify]),
+        ("*{2}{Y|}c", vec![Justify, Justify, Center]),
+        ("lV{3}r", vec![Left, Right]),
+        ("lV{3cm}r", vec![Left, Unspecified, Right]),
+        ("c:{x}c", vec![Center, Center]),
+    ] {
+        let source = format!(
+            "{types}\n\\begin{{document}}\\begin{{tabular}}{{{preamble}}}a & b & c \\\\ \\end{{tabular}}\\end{{document}}"
+        );
+        assert_eq!(alignments(&source).await, expected, "{preamble}");
+    }
+    // One that names itself ends.
+    let source = format!(
+        "{types}\n\\begin{{document}}\\begin{{tabular}}{{A}}a\\end{{tabular}}\\end{{document}}"
+    );
+    assert!(alignments(&source).await.len() <= 1000);
+}
+
+#[tokio::test]
+async fn a_line_only_later_pages_print_is_no_header() {
+    for line in [
+        r"\multicolumn{2}{c}{Continued} \\",
+        r"\multicolumn{2}{l}{\tablename\ \thetable{} -- continued} \\ \hline",
+    ] {
+        let events = body(&format!(
+            r"\begin{{longtable}}{{ll}}\caption{{T}}\\ \endfirsthead
+{line} \endhead Name & Size \\ a & 1 \\ \end{{longtable}}"
+        ))
+        .await;
+        assert_eq!(rows(&events), [["Name", "Size"], ["a", "1"]], "{line}");
+    }
+    let named = body(
+        r"\begin{longtable}{ll}\caption{T}\\ \endfirsthead
+\multicolumn{2}{c}{Continued} \\ Name & Size \\ \endhead a & 1 \\ \end{longtable}",
+    )
+    .await;
+    assert_eq!(rows(&named), [["Name", "Size"], ["a", "1"]]);
+    assert!(table_rows(&named)[0].is_header);
+}
+
+#[tokio::test]
+async fn an_empty_row_under_any_span_is_a_row() {
+    let events =
+        body(r"\begin{tabular}{lll}X & \multirow{3}{*}{A} & 1\\ \\ Y & & 2\\ \end{tabular}").await;
+    let data = document(&events).unwrap().tables[0].data.clone().unwrap();
+    assert_eq!((data.num_rows, data.num_cols), (3, 3));
+    let span = data
+        .table_cells
+        .iter()
+        .find(|cell| cell.text == "A")
+        .map(|cell| (cell.start_row_offset_idx, cell.end_row_offset_idx));
+    assert_eq!(span, Some((0, 3)));
+}
+
+#[tokio::test]
+async fn the_length_behind_an_extra_line_is_no_cell_text() {
+    let events = body(r"\begin{tabular}{l}a \\ \addlinespace[2pt] b \\ \end{tabular}").await;
+    assert_eq!(rows(&events), [["a"], ["b"]]);
+}

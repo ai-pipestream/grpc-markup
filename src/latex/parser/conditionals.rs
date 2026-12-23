@@ -34,36 +34,104 @@ const CONDITIONALS: &[&str] = &[
     "ifprimitive",
 ];
 
-/// How the names of the tests begin that packages such as `ifthen` and
-/// `etoolbox` define. They take their branches as arguments and know no
-/// `\fi`.
+/// The tests of `ifthen` and `etoolbox`. They take their branches as
+/// arguments and know no `\fi`.
 const ARGUMENT_TESTS: &[&str] = &[
-    "ifthen",
+    "ifthenelse",
     "ifdef",
-    "ifcs",
+    "ifcsdef",
     "ifundef",
-    "ifstr",
+    "ifcsundef",
+    "ifdefmacro",
+    "ifcsmacro",
+    "ifdefparam",
+    "ifcsparam",
+    "ifdefprefix",
+    "ifcsprefix",
+    "ifdefprotected",
+    "ifcsprotected",
+    "ifdefltxprotect",
+    "ifcsltxprotect",
+    "ifdefempty",
+    "ifcsempty",
+    "ifdefvoid",
+    "ifcsvoid",
+    "ifdefequal",
+    "ifcsequal",
+    "ifdefstring",
+    "ifcsstring",
+    "ifdefstrequal",
+    "ifcsstrequal",
+    "ifdefcounter",
+    "ifcscounter",
+    "ifltxcounter",
+    "ifdeflength",
+    "ifcslength",
+    "ifdefdimen",
+    "ifcsdimen",
+    "ifstrequal",
+    "ifstrempty",
     "ifblank",
-    "ifnum",
-    "ifdim",
+    "ifnumcomp",
+    "ifnumequal",
+    "ifnumgreater",
+    "ifnumless",
+    "ifnumodd",
+    "ifdimcomp",
+    "ifdimequal",
+    "ifdimgreater",
+    "ifdimless",
+    "ifboolexpr",
+    "ifboolexpe",
     "ifbool",
     "iftoggle",
     "ifinlist",
+    "ifinlistcs",
     "ifrmnum",
-    "ifltxcounter",
     "ifpatchable",
 ];
+
+/// How often a scan for the matching `\fi` may run to the end of the text
+/// and find none. Each such scan reads all of the rest, so past these the
+/// next `\fi` is taken.
+const MAX_FAILED_SCANS: u8 = 8;
+
+/// Which names a scan counts as conditionals.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Count {
+    /// The known ones, and those that look like one a class declares, such
+    /// as `\ifCLASSINFOpdf`.
+    Likely,
+    /// Those of TeX and those the document declares.
+    Known,
+    None,
+}
 
 impl Parser<'_> {
     /// Skip what `\iffalse` switches off: to its `\else` or its `\fi`, past
     /// the conditionals inside.
     ///
-    /// When an inner name was no conditional after all, its `\fi` is never
-    /// found. The text goes on after the last `\fi` then, because dropping
-    /// the rest of the document would be the larger error.
+    /// When an inner name was no conditional after all, there is one `\fi`
+    /// too few. Then only the names that are known to be conditionals count,
+    /// and at last none, so that text is never lost past the next `\fi`.
     pub(super) fn skip_false_branch(&mut self) {
+        let start = self.at;
+        for count in [Count::Likely, Count::Known, Count::None] {
+            if count != Count::None && self.failed_scans >= MAX_FAILED_SCANS {
+                continue;
+            }
+            if self.skip_to_fi(count) {
+                return;
+            }
+            self.failed_scans = self.failed_scans.saturating_add(1);
+            self.at = start;
+        }
+        self.at = self.text.len();
+    }
+
+    /// Move behind the matching `\fi` or `\else`; false when there is none.
+    fn skip_to_fi(&mut self, count: Count) -> bool {
         let mut depth = 0usize;
-        let mut last_fi = None;
         while let Some(hit) = self.text[self.at..].find(['\\', '%']) {
             let found = &self.text[self.at + hit..];
             if found.starts_with('%') {
@@ -71,28 +139,35 @@ impl Parser<'_> {
                 continue;
             }
             let name = &found[1..];
-            let letters = name
-                .find(|c: char| !c.is_ascii_alphabetic())
-                .unwrap_or(name.len());
+            let letters = letters(name);
             self.at += hit + 1 + letters;
             match &name[..letters] {
                 "" => self.at += name.chars().next().map_or(0, char::len_utf8),
-                "fi" | "else" if depth == 0 => return,
-                "fi" => {
-                    depth -= 1;
-                    last_fi = Some(self.at);
+                "fi" | "else" if depth == 0 => return true,
+                "fi" => depth -= 1,
+                // `\newif\ifdraft` declares a name and tests nothing.
+                "newif" => {
+                    let rest = self.text[self.at..].trim_start();
+                    if let Some(name) = rest.strip_prefix('\\') {
+                        self.at = self.text.len() - name.len() + self::letters(name);
+                    }
                 }
-                other if other.starts_with("if") && self.opens_conditional(other) => depth += 1,
+                other if other.starts_with("if") && self.opens_conditional(other, count) => {
+                    depth += 1;
+                }
                 _ => {}
             }
         }
-        self.at = last_fi.unwrap_or(self.text.len());
+        false
     }
 
     /// True when `name`, which the cursor stands behind, runs to a `\fi`.
-    /// A name nobody here knows is one a class declares, such as
-    /// `\ifCLASSINFOpdf`, unless a group follows it.
-    fn opens_conditional(&mut self, name: &str) -> bool {
+    /// A name nobody here knows is one a class declares, unless an argument
+    /// follows it.
+    fn opens_conditional(&mut self, name: &str, count: Count) -> bool {
+        if count == Count::None {
+            return false;
+        }
         if CONDITIONALS.contains(&name) {
             return true;
         }
@@ -103,12 +178,19 @@ impl Parser<'_> {
         if declared.contains(name) {
             return true;
         }
-        name != "iff"
-            && !ARGUMENT_TESTS.iter().any(|test| name.starts_with(test))
+        count == Count::Likely
+            && name != "iff"
+            && !ARGUMENT_TESTS.contains(&name)
             && !text[self.at..]
                 .trim_start_matches([' ', '\t'])
-                .starts_with('{')
+                .starts_with(['{', '['])
     }
+}
+
+/// How many letters `text` starts with.
+fn letters(text: &str) -> usize {
+    text.find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(text.len())
 }
 
 /// The names `\newif` declares in `text`.
@@ -119,10 +201,7 @@ fn declared_conditionals(text: &str) -> HashSet<&str> {
             let name = after
                 .trim_start_matches([' ', '\t', '{'])
                 .strip_prefix('\\')?;
-            let letters = name
-                .find(|c: char| !c.is_ascii_alphabetic())
-                .unwrap_or(name.len());
-            Some(&name[..letters])
+            Some(&name[..letters(name)])
         })
         .collect()
 }

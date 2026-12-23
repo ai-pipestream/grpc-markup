@@ -36,6 +36,12 @@ pub(super) fn flatten_nodes_at(nodes: &[Node], macros: &Macros, depth: usize) ->
 }
 
 pub(super) fn flatten_into(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
+    macros.level.set(macros.level.get() + 1);
+    flatten_list(nodes, macros, depth, out);
+    macros.level.set(macros.level.get() - 1);
+}
+
+fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline) {
     for node in nodes {
         match node {
             Node::Text(text) => out.push(text),
@@ -261,9 +267,14 @@ fn flatten_text_wrapper(
     let Some(arg) = args.first() else { return };
     match wrapper_mark(name) {
         Some(mark) => {
+            // What a macro puts in typewriter text keeps its dashes too.
+            let outer = macros
+                .literal
+                .replace(macros.literal.get() || name == "texttt");
             out.open(mark);
             flatten_into(arg, macros, depth, out);
             out.close();
+            macros.literal.set(outer);
         }
         None => flatten_into(arg, macros, depth, out),
     }

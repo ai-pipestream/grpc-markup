@@ -241,3 +241,239 @@ async fn a_path_or_key_a_macro_supplies_keeps_its_dashes() {
         ["See sec:x--y, http://e.org/a--b.png and a–b.png."]
     );
 }
+
+/// The role and the text of every caption block.
+fn roles(events: &[pb::ParseMarkupResponse]) -> Vec<(String, String)> {
+    blocks_labelled(events, pb::BlockLabel::Caption)
+        .iter()
+        .map(|caption| (caption.role.clone(), caption.text.clone()))
+        .collect()
+}
+
+/// The anchor of every picture, then of every caption block.
+fn anchors(events: &[pb::ParseMarkupResponse]) -> (Vec<&str>, Vec<&str>) {
+    let pictures = images(events);
+    let captions = blocks_labelled(events, pb::BlockLabel::Caption);
+    (
+        pictures
+            .iter()
+            .map(|picture| picture.anchor_id.as_deref().unwrap_or(""))
+            .collect(),
+        captions
+            .iter()
+            .map(|caption| caption.anchor_id.as_deref().unwrap_or(""))
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn alignment_inside_a_float_makes_no_part_of_it() {
+    for (open, close) in [
+        (r"\begin{center}", r"\end{center}"),
+        (r"\begin{minipage}{3cm}", r"\end{minipage}"),
+        (
+            r"\begin{center}\begin{minipage}{3cm}",
+            r"\end{minipage}\end{center}",
+        ),
+    ] {
+        let one = body(&format!(
+            r"\begin{{figure}}{open}\includegraphics{{a}}\caption{{Whole}}\label{{w}}{close}\end{{figure}}"
+        ))
+        .await;
+        assert_eq!(roles(&one), [(String::new(), "Whole".to_owned())], "{open}");
+        assert_eq!(anchors(&one), (vec!["w"], vec![""]), "{open}");
+        let parts = body(&format!(
+            r"\begin{{figure}}{open}
+\begin{{subfigure}}{{3cm}}\includegraphics{{a}}\caption{{A}}\label{{a}}\end{{subfigure}}
+\begin{{subfigure}}{{3cm}}\includegraphics{{b}}\caption{{B}}\label{{b}}\end{{subfigure}}
+\caption{{Whole}}\label{{w}}{close}\end{{figure}}"
+        ))
+        .await;
+        assert_eq!(
+            captions(&parts).0,
+            [vec!["A", "Whole"], vec!["B"]],
+            "{open}"
+        );
+        assert_eq!(
+            anchors(&parts),
+            (vec!["a", "b"], vec!["", "w", ""]),
+            "{open}"
+        );
+    }
+    // A piece with a `\caption` is a numbered figure, not a part of one.
+    let beside = body(
+        r"\begin{figure}
+\begin{minipage}{3cm}\includegraphics{a}\caption{A}\label{a}\end{minipage}
+\begin{minipage}{3cm}\includegraphics{b}\caption{B}\label{b}\end{minipage}
+\end{figure}",
+    )
+    .await;
+    assert_eq!(captions(&beside).0, [["A"], ["B"]]);
+    assert!(roles(&beside).iter().all(|(role, _)| role.is_empty()));
+    assert_eq!(anchors(&beside).0, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_part_without_a_caption_keeps_its_label() {
+    for part in ["subfigure", "minipage"] {
+        let events = body(&format!(
+            r"\begin{{figure}}
+\begin{{{part}}}{{3cm}}\includegraphics{{a}}\end{{{part}}}
+\begin{{{part}}}{{3cm}}\includegraphics{{b}}\label{{b}}\end{{{part}}}
+\caption{{W}}\label{{w}}\end{{figure}}
+\begin{{figure}}
+\begin{{{part}}}{{3cm}}\includegraphics{{c}}\label{{c}}\end{{{part}}}
+\begin{{{part}}}{{3cm}}\includegraphics{{d}}\label{{d}}\end{{{part}}}
+\caption{{V}}\label{{v}}\end{{figure}}"
+        ))
+        .await;
+        assert_eq!(
+            anchors(&events),
+            (vec!["w", "b", "c", "d"], vec!["", "v"]),
+            "{part}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_label_of_a_float_is_lost() {
+    for (float, expected) in [
+        (
+            r"\includegraphics{a}\caption{A}\label{x}\label{y}",
+            ("y", "x"),
+        ),
+        (
+            r"\label{y}\includegraphics{a}\caption{A}\label{x}",
+            ("y", "x"),
+        ),
+        (
+            r"\label{x}\includegraphics{a}\label{y}\caption{A}",
+            ("y", "x"),
+        ),
+        (r"\includegraphics{a}\caption{\label{y}}", ("y", "")),
+    ] {
+        let events = body(&format!(r"\begin{{figure}}{float}\end{{figure}}")).await;
+        let (pictures, captions) = anchors(&events);
+        assert_eq!(pictures, [expected.0], "{float}");
+        assert_eq!(
+            captions.first().copied().unwrap_or(""),
+            expected.1,
+            "{float}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn each_of_several_captions_goes_to_the_picture_it_stands_at() {
+    for (order, name) in [
+        (
+            r"\includegraphics{a}\caption{F1}\label{f1}\includegraphics{b}\caption{F2}\label{f2}",
+            "below",
+        ),
+        (
+            r"\caption{F1}\label{f1}\includegraphics{a}\caption{F2}\label{f2}\includegraphics{b}",
+            "above",
+        ),
+        (
+            r"\includegraphics{a}\captionof{figure}{F1}\label{f1}\includegraphics{b}\captionof{figure}{F2}\label{f2}",
+            "captionof",
+        ),
+        (
+            r"\begin{minipage}{3cm}\includegraphics{a}\end{minipage}\begin{minipage}{3cm}\caption{F1}\label{f1}\end{minipage}
+\begin{minipage}{3cm}\includegraphics{b}\end{minipage}\begin{minipage}{3cm}\caption{F2}\label{f2}\end{minipage}",
+            "beside",
+        ),
+    ] {
+        for float in ["figure", "center"] {
+            if float == "center" && name == "beside" {
+                continue;
+            }
+            let events = body(&format!(r"\begin{{{float}}}{order}\end{{{float}}}")).await;
+            assert_eq!(captions(&events).0, [["F1"], ["F2"]], "{name} {float}");
+            assert_eq!(anchors(&events).0, ["f1", "f2"], "{name} {float}");
+        }
+    }
+    let tables = body(
+        r"\begin{table}
+\begin{tabular}{l}A\end{tabular}\caption{T1}\label{t1}
+\begin{tabular}{l}B\end{tabular}\caption{T2}\label{t2}
+\end{table}",
+    )
+    .await;
+    assert_eq!(captions(&tables).1, [["T1"], ["T2"]]);
+    let starts = table_starts(&tables);
+    assert_eq!(starts[0].anchor_id.as_deref(), Some("t1"));
+    assert_eq!(starts[1].anchor_id.as_deref(), Some("t2"));
+    // A caption behind the last picture belongs to it.
+    let late = body(
+        r"\begin{figure}\caption{F1}\includegraphics{a}\caption{F2}\includegraphics{b}\caption{F3}\end{figure}",
+    )
+    .await;
+    assert_eq!(
+        captions(&late).0,
+        [vec!["F1"], vec!["F2"]],
+        "a picture takes one caption by standing next to it"
+    );
+    assert_eq!(
+        roles(&late).last(),
+        Some(&("figure".to_owned(), "F3".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn a_captionof_the_kind_a_float_does_not_show_leaves_it_to_its_caption() {
+    let events = body(
+        r"\begin{figure}
+\includegraphics{a}
+\captionof{table}{T1\label{tab:in}}
+\label{fig:outer}
+\caption{F1}
+\end{figure}",
+    )
+    .await;
+    assert_eq!(captions(&events).0, [["F1"]]);
+    assert_eq!(anchors(&events), (vec!["fig:outer"], vec!["", "tab:in"]));
+    assert_eq!(
+        roles(&events),
+        [
+            (String::new(), "F1".to_owned()),
+            ("table".to_owned(), "T1".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_captionof_takes_an_entry_for_the_list() {
+    let events = body(
+        r"\begin{center}\includegraphics{a}\captionof{figure}[Short]{Long caption}\end{center}
+\begin{center}\begin{tabular}{l}A\end{tabular}\captionof{table}[Short]{Long table}\end{center}
+\begin{longtable}{l}\captionof{table}[S]{LongCap}\\ B \\ \end{longtable}",
+    )
+    .await;
+    let (pictures, tables) = captions(&events);
+    assert_eq!(pictures, [["Long caption"]]);
+    assert_eq!(tables, [["Long table"], ["LongCap"]]);
+    assert_eq!(paragraphs(&events), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_figure_that_lays_its_pictures_out_in_a_table_captions_the_table() {
+    let events = body(
+        r"\begin{figure}
+\begin{tabular}{cc}\includegraphics{a}&\includegraphics{b}\\left&right\end{tabular}
+\caption{Side by side}\label{fig:both}
+\end{figure}
+\begin{figure}\includegraphics{c}\caption{Alone}\label{fig:c}\end{figure}",
+    )
+    .await;
+    // Pictures in cells make no blocks, so the table is what is shown.
+    assert_eq!(images(&events).len(), 1);
+    let (pictures, tables) = captions(&events);
+    assert_eq!(tables, [["Side by side"]]);
+    assert_eq!(pictures, [["Alone"]]);
+    assert_eq!(
+        table_starts(&events)[0].anchor_id.as_deref(),
+        Some("fig:both")
+    );
+    assert_eq!(anchors(&events), (vec!["fig:c"], vec![""]));
+}

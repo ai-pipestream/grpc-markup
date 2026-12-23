@@ -3,6 +3,7 @@
 //! Tolerant recursive-descent LaTeX parser.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 #[cfg(test)]
 use std::sync::OnceLock;
 
@@ -11,14 +12,18 @@ use crate::parse::{Cancel, ParseError};
 use super::macros::CustomMacro;
 use super::shows::Shows;
 use super::vocab::{
-    ASSIGNED, HEADINGS, MATH_ENVS, SUB_FLOATS, TAB_STOPS, VERBATIM_ENVS, accent_named, box_spec,
-    citation_kind, front_matter_role, ignored_spec, is_picture, is_text_wrapper, layout_env_spec,
+    ASSIGNED, BOX_SPECS, CITATIONS, HEADINGS, IGNORED_SPECS, MATH_ENVS, SUB_FLOATS, TAB_STOPS,
+    VERBATIM_ENVS, accent_named, front_matter_role, is_picture, is_text_wrapper, layout_env_spec,
     symbol, takes_a_name,
 };
 use super::{CANCEL_STRIDE, MAX_ENV_NAME, MAX_NESTING};
 
 mod args;
 mod conditionals;
+
+/// The characters [`Parser::nodes`] does not read as plain text. All are
+/// ASCII, so the text between two of them is whole characters.
+const READ_APART: &[u8] = b"%{}$\\~&-`'";
 
 #[cfg(test)]
 static EMPTY_CUSTOM_MACROS: OnceLock<HashMap<String, CustomMacro>> = OnceLock::new();
@@ -64,6 +69,7 @@ pub(super) enum Node {
 }
 
 /// How many arguments a macro consumes at parse time.
+#[derive(Clone, Copy)]
 pub(super) enum Sig {
     /// No arguments; adjacent groups are ordinary content.
     None,
@@ -93,23 +99,33 @@ pub(super) enum Sig {
     Assigned,
 }
 
+/// The macros the long lists of the vocabulary name, by name: every macro of
+/// a document asks for its signature, and most are on none of the lists.
+static LISTED: LazyLock<HashMap<&str, Sig>> = LazyLock::new(|| {
+    let citations = CITATIONS.iter().map(|(name, _)| (*name, Sig::Citation));
+    let assigned = ASSIGNED.iter().map(|name| (*name, Sig::Assigned));
+    let boxes = BOX_SPECS
+        .iter()
+        .map(|(name, spec)| (*name, Sig::Boxed(spec)));
+    let ignored = IGNORED_SPECS
+        .iter()
+        .map(|(name, spec)| (*name, Sig::Ignored(spec)));
+    citations
+        .chain(assigned)
+        .chain(boxes)
+        .chain(ignored)
+        .collect()
+});
+
 /// The signature of a macro name.
 pub(super) fn signature(name: &str) -> Sig {
-    if let Some(spec) = ignored_spec(name) {
-        return Sig::Ignored(spec);
-    }
-    if let Some(spec) = box_spec(name) {
-        return Sig::Boxed(spec);
-    }
-    if ASSIGNED.contains(&name) {
-        return Sig::Assigned;
-    }
-    if citation_kind(name).is_some() {
-        return Sig::Citation;
+    if let Some(listed) = LISTED.get(name) {
+        return *listed;
     }
     match name {
         "hline" => return Sig::None,
-        "toprule" | "midrule" | "bottomrule" | "item" | "tabularnewline" | "footnotemark" => {
+        "toprule" | "midrule" | "bottomrule" | "item" | "tabularnewline" | "footnotemark"
+        | "addlinespace" => {
             return Sig::OptOnly;
         }
         "cline" | "cmidrule" => return Sig::Rule(1),
@@ -161,6 +177,8 @@ pub(super) struct Parser<'t> {
     pub(super) literal: bool,
     /// The conditionals `\newif` declares, collected when first asked for.
     declared_ifs: Option<HashSet<&'t str>>,
+    /// Scans for the end of an `\iffalse` that found none.
+    failed_scans: u8,
     pub(super) flattened: u64,
     no_brace_from: usize,
     no_bracket_from: usize,
@@ -189,6 +207,7 @@ impl<'t> Parser<'t> {
             tabbing: 0,
             literal: false,
             declared_ifs: None,
+            failed_scans: 0,
             flattened: 0,
             no_brace_from: usize::MAX,
             no_bracket_from: usize::MAX,
@@ -269,8 +288,13 @@ impl<'t> Parser<'t> {
                     self.at += len;
                 }
                 _ => {
-                    run.push(c);
-                    self.at += c.len_utf8();
+                    let first = c.len_utf8();
+                    let plain = rest.as_bytes()[first..]
+                        .iter()
+                        .take_while(|byte| !READ_APART.contains(byte))
+                        .count();
+                    run.push_str(&rest[..first + plain]);
+                    self.at += first + plain;
                 }
             }
         }
@@ -507,6 +531,13 @@ impl<'t> Parser<'t> {
                 if !args.is_empty() {
                     args.extend(self.take_braced_nodes(count - 1));
                 }
+                (opt, None, args)
+            }
+            Sig::Fixed(count) if base == "captionof" => {
+                // `{type}[list entry]{caption}`
+                let mut args = self.take_braced_nodes(1);
+                let opt = self.take_opt();
+                args.extend(self.take_braced_nodes(count - 1));
                 (opt, None, args)
             }
             Sig::Fixed(_) if base == "subcaptionbox" => {

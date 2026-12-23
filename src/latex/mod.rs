@@ -102,6 +102,7 @@ use macros::{
     inline_delimiters,
 };
 use parser::{Node, Parser};
+use table::collect_column_types;
 use vocab::front_matter_role;
 use walk::{Ctx, Walk};
 
@@ -136,6 +137,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let start = text.find("\\begin{document}").unwrap_or(0);
     let inlined = inline_delimiters(text, &text[start..], &definitions)
         .map(|body| format!("{}{body}", &text[..start]));
+    let input_len = text.len();
     let text = inlined.as_deref().unwrap_or(text);
 
     let mut parser = Parser::with_custom(text, emitter.cancel().clone(), &definitions);
@@ -149,8 +151,9 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
         parser.flattened,
     );
 
-    let mut macros = Macros::with_opaque(definitions, opaque, text.len());
+    let mut macros = Macros::with_opaque(definitions, opaque, input_len);
     macros.theorems = collect_theorems(text);
+    macros.columns = collect_column_types(text);
 
     // Preamble metadata surfaces even though the preamble is skipped.
     let mut title = None;

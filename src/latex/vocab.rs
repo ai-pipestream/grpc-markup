@@ -2,6 +2,9 @@
 
 //! LaTeX keyword tables, symbols, accents, and environment categories.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use crate::proto::v1 as pb;
 use crate::spans::Mark;
 
@@ -262,12 +265,12 @@ pub(super) const SYMBOLS: &[(&str, &str)] = &[
     ("quotesinglbase", "‚"),
 ];
 
-/// The text a symbol macro prints, when the name is one.
+/// The text a symbol macro prints, when the name is one. Every macro is
+/// asked, so the list is read once into a map.
 pub(super) fn symbol(name: &str) -> Option<&'static str> {
-    SYMBOLS
-        .iter()
-        .find(|(symbol, _)| *symbol == name)
-        .map(|(_, text)| *text)
+    static BY_NAME: LazyLock<HashMap<&str, &str>> =
+        LazyLock::new(|| SYMBOLS.iter().copied().collect());
+    BY_NAME.get(name).copied()
 }
 
 /// Macros that are horizontal space and nothing else; each reads as a
@@ -388,6 +391,7 @@ pub(super) const TABLE_RULES: &[&str] = &[
     "bottomrule",
     "cmidrule",
     "specialrule",
+    "addlinespace",
 ];
 
 /// True when `name` is a table horizontal-rule macro.
@@ -682,31 +686,60 @@ pub(super) enum FloatKind {
     Table,
 }
 
+impl FloatKind {
+    pub(super) const fn other(self) -> Self {
+        match self {
+            Self::Figure => Self::Table,
+            Self::Table => Self::Figure,
+        }
+    }
+
+    /// The role of a caption of this kind that nothing on the page took.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Figure => "figure",
+            Self::Table => "table",
+        }
+    }
+}
+
+/// How an environment that can hold a `\caption` stands to a float.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FloatScope {
+    /// A float of its own.
+    Whole,
+    /// A numbered part of one: its caption reads `(a) ...`.
+    Part,
+    /// A piece of the page, and a float only when it holds a caption or
+    /// stands in one beside other pieces.
+    Box,
+    /// Alignment: what it holds stands where the environment stands.
+    Aligned,
+}
+
 /// Environments whose `\caption` belongs to the picture or table in them.
-/// The flag tells the ones that are part of a page only and are a float
-/// just when they hold a caption.
-pub(super) const FLOAT_ENVS: &[(&str, FloatKind, bool)] = &[
-    ("figure", FloatKind::Figure, true),
-    ("wrapfigure", FloatKind::Figure, true),
-    ("floatingfigure", FloatKind::Figure, true),
-    ("sidewaysfigure", FloatKind::Figure, true),
-    ("SCfigure", FloatKind::Figure, true),
-    ("subfigure", FloatKind::Figure, true),
-    ("table", FloatKind::Table, true),
-    ("wraptable", FloatKind::Table, true),
-    ("sidewaystable", FloatKind::Table, true),
-    ("threeparttable", FloatKind::Table, true),
-    ("subtable", FloatKind::Table, true),
-    ("minipage", FloatKind::Figure, false),
-    ("center", FloatKind::Figure, false),
+pub(super) const FLOAT_ENVS: &[(&str, FloatKind, FloatScope)] = &[
+    ("figure", FloatKind::Figure, FloatScope::Whole),
+    ("wrapfigure", FloatKind::Figure, FloatScope::Whole),
+    ("floatingfigure", FloatKind::Figure, FloatScope::Whole),
+    ("sidewaysfigure", FloatKind::Figure, FloatScope::Whole),
+    ("SCfigure", FloatKind::Figure, FloatScope::Whole),
+    ("subfigure", FloatKind::Figure, FloatScope::Part),
+    ("table", FloatKind::Table, FloatScope::Whole),
+    ("wraptable", FloatKind::Table, FloatScope::Whole),
+    ("sidewaystable", FloatKind::Table, FloatScope::Whole),
+    ("threeparttable", FloatKind::Table, FloatScope::Whole),
+    ("subtable", FloatKind::Table, FloatScope::Part),
+    ("minipage", FloatKind::Figure, FloatScope::Box),
+    ("center", FloatKind::Figure, FloatScope::Aligned),
 ];
 
-/// The float an environment is: its kind, and whether it is one always.
-pub(super) fn float_env(base: &str) -> Option<(FloatKind, bool)> {
+/// The kind and the scope of a float environment.
+pub(super) fn float_env(base: &str) -> Option<(FloatKind, FloatScope)> {
     FLOAT_ENVS
         .iter()
         .find(|(name, ..)| *name == base)
-        .map(|(_, kind, always)| (*kind, *always))
+        .map(|(_, kind, scope)| (*kind, *scope))
 }
 
 /// Macros that set a part of a float with its own caption:

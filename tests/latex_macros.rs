@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::latex::paragraphs;
 use common::{
     blocks_labelled, client, document, options, parse_ok, spanned, table_rows, table_starts, texts,
 };
@@ -342,4 +343,16 @@ Last
     ]
     .map(|(text, anchor)| (text.to_owned(), anchor.map(str::to_owned)));
     assert_eq!(anchors, expected);
+}
+
+#[tokio::test]
+async fn typewriter_text_from_a_macro_keeps_its_dashes() {
+    let client = client().await;
+    let events = parse_ok(
+        &client,
+        "\\newcommand{\\flag}{--verbose}\\begin{document}Use \\texttt{\\flag} -- or \\flag.\\end{document}",
+        options(pb::MarkupFormat::Latex),
+    )
+    .await;
+    assert_eq!(paragraphs(&events), ["Use --verbose – or –verbose."]);
 }

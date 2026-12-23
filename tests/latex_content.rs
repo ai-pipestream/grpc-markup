@@ -6,7 +6,7 @@
 mod common;
 
 use common::latex::{body, captions, paragraphs, rows};
-use common::{blocks_labelled, client, images, options, parse_ok, texts};
+use common::{blocks_labelled, client, images, options, parse_ok, text_blocks, texts};
 use grpc_markup::proto::v1 as pb;
 
 // ------------------------------------------------------ layout arguments
@@ -356,4 +356,90 @@ async fn each_part_of_the_front_matter_is_its_own_block() {
             block("affiliation", "Lab B"),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_footnote_in_styled_text_leaves_the_sentence_whole() {
+    use pb::BlockLabel::{Footnote, ListItem, Paragraph};
+    let events = body(
+        r"See \textbf{bold\footnote{n1}} text. {\em Group\footnote{n2} too.}
+
+Read \href{http://u.org}{site\footnote{n3}} now.
+
+\begin{itemize}\item \textcolor{red}{X\footnote{n4}} y\end{itemize}",
+    )
+    .await;
+    let found: Vec<(pb::BlockLabel, &str)> = text_blocks(&events)
+        .iter()
+        .map(|block| (block.label(), block.text.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Paragraph, "See bold1 text. Group2 too."),
+            (Footnote, "n1"),
+            (Footnote, "n2"),
+            (Paragraph, "Read site3 now."),
+            (Footnote, "n3"),
+            (ListItem, "X4 y"),
+            (Footnote, "n4"),
+        ]
+    );
+    let blocks = text_blocks(&events);
+    let bold = blocks[0]
+        .spans
+        .iter()
+        .find(|span| span.styles.contains(&(pb::SpanStyle::Bold as i32)))
+        .and_then(|span| span.range);
+    assert_eq!(bold.map(|range| (range.start, range.end)), Some((4, 9)));
+    assert!(
+        blocks[3]
+            .spans
+            .iter()
+            .any(|span| span.hyperlink.as_deref() == Some("http://u.org")),
+        "the link is kept"
+    );
+}
+
+#[tokio::test]
+async fn what_iffalse_skips_ends_at_its_own_fi() {
+    for (skipped, name) in [
+        (r"\iffalse \newif\ifanonymous \anonymoustrue \fi", "newif"),
+        (r"\iffalse \newif \ifanonymous \fi", "newif and a blank"),
+        (r"\iffalse \ifoot[x]{y} \fi", "optional argument"),
+        (r"\iffalse \ifmine\foo{y}{n} off \fi", "an unknown test"),
+        (r"\iffalse \ifstrict a\else b\fi \fi", "a class's own"),
+        (
+            r"\iffalse \ifstrequal{a}{b}{\ifx a b c\fi}{d} \fi",
+            "etoolbox",
+        ),
+    ] {
+        let events = body(&format!(
+            "One. {skipped}\n\n\\section{{Two}}\n\nThree. \\iffalse gone \\fi Four."
+        ))
+        .await;
+        assert_eq!(paragraphs(&events), ["One.", "Three. Four."], "{name}");
+        assert_eq!(
+            blocks_labelled(&events, pb::BlockLabel::SectionHeader).len(),
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_address_in_a_sentence_and_the_label_of_a_list_stay_in_place() {
+    let events = body(
+        r"Write to \email{a@b.org}, please.
+
+\begin{inparaenum}[(i)]\item one \item two\end{inparaenum}
+
+\begin{equation}\label{eq:none}\end{equation}",
+    )
+    .await;
+    let texts: Vec<&str> = text_blocks(&events)
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(texts, ["Write to a@b.org, please.", "one", "two"]);
 }

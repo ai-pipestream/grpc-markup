@@ -698,3 +698,84 @@ fn nested_floats_cost_their_size_and_not_their_depth_times_it() {
         assert!(deep < flat * 8, "{open}: {deep:?} against {flat:?}");
     }
 }
+
+#[test]
+fn latex_that_is_read_ahead_is_read_once() {
+    // Each of these took seconds to minutes: a search that starts over for
+    // every name, every `\verb`, every caption or every spanning cell.
+    let delimiter = "\\newcommand{\\be}{\\begin{equation}}\\begin{document}";
+    let signs: String = (0..60_000)
+        .filter_map(|n| char::from_u32(0x4E00 + n % 20_000))
+        .map(|sign| format!("\\verb{sign}"))
+        .collect();
+    let covered = format!(
+        "\\begin{{tabular}}{{l}}{}\\\\\n{}\\end{{tabular}}",
+        "\\multirow{10000}*{x}&".repeat(1000),
+        "\\multicolumn{1000}{c}{}\\\\\n".repeat(4000)
+    );
+    for (document, name) in [
+        (
+            format!("{}{}", "\\newtheorem{".repeat(60_000), "}".repeat(60_000)),
+            "theorem names",
+        ),
+        (format!("{delimiter}{signs}"), "verb"),
+        (
+            format!(
+                "\\begin{{figure}}\\begin{{tabular}}{{l}}A\\end{{tabular}}{}{}\\end{{figure}}",
+                "\\captionof{table}{c}".repeat(20_000),
+                "\\includegraphics{x}".repeat(20_000)
+            ),
+            "captions",
+        ),
+        (covered, "covered rows"),
+        ("\\iffalse \\ifmine\\a \\fi ".repeat(60_000), "conditionals"),
+    ] {
+        let outcome = hostile(Format::Latex, document);
+        assert!(outcome.result.is_ok(), "{name}: {:?}", outcome.result);
+        assert!(
+            outcome.elapsed < Duration::from_secs(8),
+            "{name}: {:?}",
+            outcome.elapsed
+        );
+    }
+}
+
+#[test]
+fn an_environment_a_macro_opens_draws_on_the_expansion_budget() {
+    let words = "w ".repeat(110);
+    let document = format!(
+        "\\newcommand{{\\a}}{{\\begin{{x}}{words}}}\n\\begin{{document}}\n{}\\end{{document}}",
+        "\\a".repeat(200_000)
+    );
+    let size = document.len();
+    let outcome = hostile(Format::Latex, document);
+    outcome.within(BOUND);
+    let text = outcome.text().len();
+    assert!(text < size * 12, "{text} bytes from {size}");
+}
+
+#[test]
+fn chained_macros_do_not_add_up_their_nesting() {
+    // Each macro nests as deep as a document may, and calls the next.
+    for (open, close) in [
+        ("\\begin{figure}", "\\end{figure}"),
+        ("\\textbf{", "}"),
+        ("\\subfloat{", "}"),
+        ("\\begin{center}\\caption{c}", "\\end{center}"),
+    ] {
+        let mut document = String::new();
+        for n in 0..15u8 {
+            let (name, next) = (char::from(b'a' + n), char::from(b'b' + n));
+            document.push_str(&format!(
+                "\\newcommand{{\\x{name}}}{{{}\\x{next} {}}}\n",
+                open.repeat(100),
+                close.repeat(100)
+            ));
+        }
+        document.push_str("\\begin{document}Before \\xa after.\\end{document}");
+        let outcome = hostile(Format::Latex, document);
+        assert!(outcome.result.is_ok(), "{open}: {:?}", outcome.result);
+        assert!(outcome.text().contains("after."), "{open}");
+        assert!(outcome.warned(pb::WarningCode::UnmappedConstruct, "expansion"));
+    }
+}

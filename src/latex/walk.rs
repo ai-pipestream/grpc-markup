@@ -12,7 +12,7 @@ use super::flatten::{
     clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_name, flatten_nodes,
 };
 use super::float::{Float, is_sub_float, label_in};
-use super::macros::{Flattened, Macros};
+use super::macros::{Flattened, Macros, scan_balanced_brace};
 use super::parser::Node;
 use super::shows::Shows;
 use super::vocab::{
@@ -71,6 +71,18 @@ impl Walk<'_, '_> {
     }
 
     fn walk_nodes_into(
+        &mut self,
+        nodes: &[Node],
+        ctx: &Ctx,
+        buffer: &mut Inline,
+    ) -> Result<(), ParseError> {
+        self.macros.level.set(self.macros.level.get() + 1);
+        let result = self.walk_list(nodes, ctx, buffer);
+        self.macros.level.set(self.macros.level.get() - 1);
+        result
+    }
+
+    fn walk_list(
         &mut self,
         nodes: &[Node],
         ctx: &Ctx,
@@ -141,8 +153,8 @@ impl Walk<'_, '_> {
                 } => {
                     self.flush(buffer, ctx)?;
                     let kind = float_env(name.trim_end_matches('*'));
-                    if let Some((kind, always)) = kind {
-                        self.float(kind, always, *shows, body, ctx)?;
+                    if let Some((kind, scope)) = kind {
+                        self.float(kind, scope, *shows, body, ctx)?;
                     } else {
                         self.environment(name, opt.as_deref(), arg.as_deref(), raw, body, ctx)?;
                     }
@@ -189,6 +201,7 @@ impl Walk<'_, '_> {
             return Ok(());
         }
         if matches!(name, "caption" | "captionof") && self.macros.is_claimed(args) {
+            self.step_over_caption();
             return Ok(());
         }
         if is_paragraph_break(name) {
@@ -201,6 +214,12 @@ impl Walk<'_, '_> {
             self.flush(buffer, ctx)?;
             self.sub_float(name, opt, args, ctx)?;
             return self.emit_flattened_notes();
+        }
+        if name == "email" && !buffer.is_empty() {
+            // An address in a sentence, not the front matter.
+            args.iter()
+                .for_each(|arg| flatten_into(arg, &self.macros, 0, buffer));
+            return Ok(());
         }
         if is_structural(name) {
             let found = label_after(nodes, index, &self.macros);
@@ -464,13 +483,11 @@ impl Walk<'_, '_> {
                 })?;
                 self.nodes(body, ctx)
             }
+            _ if MATH_ENVS.contains(&base) && only_names(raw) => Ok(()),
             // The body has no other delimiters.
             "displaymath" | "math" | "dmath" => self.formula(raw, None),
             // Alignment and numbering are in the name of the environment.
             _ if MATH_ENVS.contains(&base) => {
-                if raw.trim().is_empty() {
-                    return Ok(());
-                }
                 self.formula(&format!("\\begin{{{name}}}{raw}\\end{{{name}}}"), None)
             }
             _ if self.macros.theorems.contains_key(base) || THEOREM_ENVS.contains(&base) => {
@@ -489,9 +506,11 @@ impl Walk<'_, '_> {
                 };
                 self.nodes(body, &quoted)
             }
-            "itemize" => self.list(body, false, None, ctx),
-            "enumerate" => self.list(body, true, opt, ctx),
-            "description" => self.list(body, false, None, ctx),
+            "enumerate" | "compactenum" | "asparaenum" | "inparaenum" => {
+                self.list(body, true, opt, ctx)
+            }
+            "itemize" | "compactitem" | "asparaitem" | "inparaitem" | "description"
+            | "compactdesc" | "asparadesc" | "inparadesc" => self.list(body, false, None, ctx),
             _ if TABULAR_ENVS.contains(&base) => self.tabular(body),
             "verbatim" | "lstlisting" | "minted" => self.emit_code_env(base, opt, arg, raw),
             "tikzpicture" => self.emit_tikz_env(raw),
@@ -680,8 +699,22 @@ impl Walk<'_, '_> {
                 ..Block::default()
             }
         };
-        self.emitter.text_block(block)
+        self.emitter.text_block(block)?;
+        // A footnote met in this text follows it, not a later one.
+        self.emit_flattened_notes()
     }
+}
+
+/// True for the body of a formula that is blank but for its `\label`s.
+fn only_names(raw: &str) -> bool {
+    let mut rest = raw.trim_start();
+    while let Some(label) = rest.strip_prefix("\\label") {
+        let Some((_, tail)) = scan_balanced_brace(label.trim_start()) else {
+            return false;
+        };
+        rest = tail.trim_start();
+    }
+    rest.is_empty()
 }
 
 /// True for the separators between authors; the capital forms are those of

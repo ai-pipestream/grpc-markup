@@ -4,7 +4,7 @@
 //! blanks and comments TeX lets stand between them.
 
 use super::super::MAX_ENV_NAME;
-use super::super::macros::MAX_OPT_BYTES;
+use super::super::macros::{MAX_OPT_BYTES, code_end};
 use super::{Node, Parser, simple_macro};
 
 impl Parser<'_> {
@@ -143,12 +143,7 @@ impl Parser<'_> {
             open
         };
         let body = &rest[open.len_utf8()..];
-        let end = body
-            .char_indices()
-            .take(MAX_OPT_BYTES)
-            .find(|(_, c)| *c == close || *c == '\n')
-            .filter(|(_, c)| *c == close)
-            .map(|(end, _)| end);
+        let end = code_end(body, close);
         let Some(end) = end.filter(|_| !open.is_whitespace()) else {
             self.at = saved;
             return None;

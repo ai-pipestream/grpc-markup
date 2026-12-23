@@ -17,34 +17,39 @@ use super::macros::{Flattened, Macros};
 use super::parser::Node;
 use super::shows::Shows;
 use super::table::{TableParts, emit_tabular};
-use super::vocab::{FloatKind, SUB_FLOATS, TABULAR_ENVS, box_spec, float_env};
+use super::vocab::{FloatKind, FloatScope, SUB_FLOATS, TABULAR_ENVS, box_spec, float_env};
 use super::walk::{Ctx, Walk, label_key};
+
+mod claims;
+
+pub(super) use claims::Float;
 
 /// The role of a caption that belongs to one part of a float. It stands
 /// before its picture.
 const PART: &str = "subfigure";
-
-/// A float being walked, with what no picture or table has claimed yet.
-pub(super) struct Float {
-    /// What the label names; `None` when the body shows neither.
-    target: Option<FloatKind>,
-    captions: Vec<Caption>,
-    label: Option<String>,
-}
 
 /// One flattened caption with the footnotes met in it.
 struct Caption {
     text: String,
     spans: Vec<pb::InlineSpan>,
     notes: Vec<Flattened>,
-    /// The kind a `\captionof` states.
-    stated: Option<FloatKind>,
-    /// A label that is this caption's and not the whole float's.
+    /// The kind it states, as `\captionof` does, or that of its float.
+    kind: FloatKind,
+    stated: bool,
+    /// The label inside it or right behind it.
     label: Option<String>,
-    /// What it names, as [`Float::target`].
-    target: Option<FloatKind>,
-    /// Its role when nothing claims it.
-    role: &'static str,
+    /// Its place among the captions of the float.
+    order: usize,
+    /// Which of several captions of its kind it goes with.
+    group: usize,
+}
+
+/// What stands in a float, as far as it tells which caption is whose.
+enum Token {
+    /// A caption, by its order.
+    Caption(usize),
+    /// A picture or a table.
+    Item(FloatKind),
 }
 
 /// What was lifted out of a float's body.
@@ -52,11 +57,16 @@ struct Caption {
 /// The nodes stay where they are: `claims` names them to the walk, which
 /// steps over them, so that no level of nested floats copies the levels
 /// under it.
-#[derive(Default)]
 struct Lifted {
+    /// The kind of the float.
+    kind: FloatKind,
     captions: Vec<Caption>,
     label: Option<String>,
     claims: Vec<usize>,
+    tokens: Vec<Token>,
+    /// The kind of each caption the walk will step over, in order; `None`
+    /// for one that prints nothing.
+    steps: Vec<Option<FloatKind>>,
 }
 
 impl Walk<'_, '_> {
@@ -64,27 +74,34 @@ impl Walk<'_, '_> {
     pub(super) fn float(
         &mut self,
         kind: FloatKind,
-        always: bool,
+        scope: FloatScope,
         shows: Shows,
         body: &[Node],
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
-        let mut lifted = Lifted::default();
-        // What a float around this one looked through holds no caption that
-        // is still to be found.
-        if shows.has(Shows::CAPTION) && !self.macros.is_claimed(body) {
-            lift(body, &self.macros, &mut lifted);
-        } else if always {
-            // Only the label can be its own; no need to look any deeper.
-            if let Some((key, args)) = body.iter().find_map(|node| own_label(node, &self.macros)) {
-                lifted.claim(args, &self.macros);
-                lifted.label = Some(key);
-            }
-        }
-        if !always && lifted.captions.is_empty() && lifted.label.is_none() {
+        let captioned = shows.has(Shows::CAPTION);
+        let around = self.floats.last().map(|float| float.kind);
+        let (kind, reads) = match scope {
+            FloatScope::Whole | FloatScope::Part => (kind, true),
+            // A piece of a float is of its kind, and has its own label.
+            FloatScope::Box => (
+                around.unwrap_or(kind),
+                captioned || (around.is_some() && shows.has_item()),
+            ),
+            FloatScope::Aligned => (around.unwrap_or(kind), captioned),
+        };
+        // What a float around this one looked through holds nothing that is
+        // still to be found.
+        if !reads || self.macros.is_claimed(body) {
             return self.nodes(body, ctx);
         }
-        self.walk_float(kind, lifted, body, ctx)
+        let mut lifted = Lifted::new(kind);
+        lift(body, &self.macros, &mut lifted);
+        let bare = lifted.claims.is_empty();
+        if bare && matches!(scope, FloatScope::Box | FloatScope::Aligned) {
+            return self.nodes(body, ctx);
+        }
+        self.walk_float(scope == FloatScope::Part, lifted, body, ctx)
     }
 
     /// Walk `\subfloat[caption]{content}` and its siblings.
@@ -95,95 +112,67 @@ impl Walk<'_, '_> {
         args: &[Vec<Node>],
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
-        let caption = if name == "subcaptionbox" {
-            (args.len() > 1).then(|| read_caption(&args[0], None, &self.macros))
-        } else {
-            opt.map(|raw| read_caption(&self.macros.parse(raw), None, &self.macros))
-        };
-        let mut lifted = Lifted::default();
-        lifted.captions.extend(caption.flatten());
-        let content = args.last().map(Vec::as_slice).unwrap_or_default();
-        lift(content, &self.macros, &mut lifted);
-        let kind = if name == "subtable" {
+        let mut lifted = Lifted::new(if name == "subtable" {
             FloatKind::Table
         } else {
             FloatKind::Figure
-        };
-        self.walk_float(kind, lifted, content, ctx)
+        });
+        if name == "subcaptionbox" {
+            if args.len() > 1 {
+                lifted.caption(&args[0], None, &self.macros);
+            }
+        } else if let Some(raw) = opt {
+            lifted.caption(&self.macros.parse(raw), None, &self.macros);
+        }
+        let content = args.last().map(Vec::as_slice).unwrap_or_default();
+        lift(content, &self.macros, &mut lifted);
+        self.walk_float(true, lifted, content, ctx)
     }
 
     fn walk_float(
         &mut self,
-        kind: FloatKind,
+        part: bool,
         mut lifted: Lifted,
         body: &[Node],
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
-        let picture = Shows::any(body, Shows::PICTURE);
-        let table = Shows::any(body, Shows::TABLE);
-        // A float that shows only the other kind is that kind.
-        let target = |kind: FloatKind| match (kind, picture, table) {
-            (FloatKind::Figure, true, _) | (FloatKind::Table, true, false) => {
-                Some(FloatKind::Figure)
-            }
-            (FloatKind::Table, _, true) | (FloatKind::Figure, false, true) => {
-                Some(FloatKind::Table)
-            }
-            (_, false, false) => None,
-        };
-        for caption in &mut lifted.captions {
-            let kind = caption.stated.unwrap_or(kind);
-            caption.target = target(kind);
-            caption.role = match kind {
-                FloatKind::Figure => "figure",
-                FloatKind::Table => "table",
-            };
-        }
-        let label = lifted.label.or_else(|| {
-            lifted
-                .captions
-                .iter_mut()
-                .filter(|caption| caption.stated.is_none())
-                .find_map(|caption| caption.label.take())
-        });
-        self.floats.push(Float {
-            target: target(kind),
-            captions: lifted.captions,
-            label,
-        });
+        let float = Float::new(lifted.kind, part, Shows::of(body), &mut lifted);
+        self.floats.push(float);
         let result = self.nodes(body, ctx);
         let float = self.floats.pop().expect("pushed just above");
         self.macros.release(&lifted.claims);
         result?;
-        let mut label = float.label;
-        for caption in float.captions {
-            let role = caption.role;
-            // A caption with a label of its own leaves the float's.
-            let anchor = if caption.label.is_none() {
-                label.take()
-            } else {
-                None
-            };
-            self.emit_caption(caption, role, anchor)?;
+        let (captions, mut label) = float.finish();
+        for caption in captions {
+            let role = caption.kind.name();
+            self.emit_caption(caption, role, &mut label)?;
         }
         Ok(())
     }
 
+    /// Emit a caption under its own label, or under `spare` when it has none.
     fn emit_caption(
         &mut self,
         caption: Caption,
         role: &str,
-        anchor: Option<String>,
+        spare: &mut Option<String>,
     ) -> Result<(), ParseError> {
         self.emitter.text_block(Block {
             label: pb::BlockLabel::Caption,
             role: role.to_owned(),
             text: caption.text,
             spans: caption.spans,
-            anchor_id: anchor.or(caption.label),
+            anchor_id: caption.label.or_else(|| spare.take()),
             ..Block::default()
         })?;
         self.emit_notes(caption.notes)
+    }
+
+    /// The walk steps over a caption that a float has read.
+    pub(super) fn step_over_caption(&mut self) {
+        if let Some(float) = self.floats.last_mut() {
+            float.step_over_caption();
+        }
     }
 
     /// The label and the captions the next item of `kind` claims from the
@@ -192,25 +181,24 @@ impl Walk<'_, '_> {
         let mut part = Vec::new();
         let mut whole = Vec::new();
         let mut label = None;
-        for (depth, float) in self.floats.iter_mut().enumerate().rev() {
-            let names = |target: Option<FloatKind>| target.is_none_or(|target| target == kind);
-            let (mut captions, others): (Vec<_>, Vec<_>) = std::mem::take(&mut float.captions)
-                .into_iter()
-                .partition(|caption| names(caption.target));
-            float.captions = others;
+        for float in self.floats.iter_mut().rev() {
+            let mut captions = float.claim(kind);
             if label.is_none() {
                 label = captions
                     .iter_mut()
-                    .filter(|caption| caption.stated.is_some())
+                    .filter(|caption| caption.stated)
                     .find_map(|caption| caption.label.take());
             }
-            if label.is_none() && names(float.target) {
+            if label.is_none() && float.is_label_of(kind) {
                 label = float.label.take();
             }
-            if depth > 0 {
-                part.extend(captions);
+            if label.is_none() {
+                label = captions.iter_mut().find_map(|caption| caption.label.take());
+            }
+            if float.part {
+                part.append(&mut captions);
             } else {
-                whole = captions;
+                whole.append(&mut captions);
             }
         }
         (label, part, whole)
@@ -220,21 +208,30 @@ impl Walk<'_, '_> {
     /// goes before it, the caption of the whole float after it.
     pub(super) fn float_image(&mut self, mut image: Image) -> Result<(), ParseError> {
         let (label, part, whole) = self.claim(FloatKind::Figure);
-        image.anchor_id = label.or(image.anchor_id);
+        // A picture that has its own label leaves the float's to a caption,
+        // or a reference to the whole float would find nothing.
+        let mut spare = match image.anchor_id {
+            Some(_) => label,
+            None => {
+                image.anchor_id = label;
+                None
+            }
+        };
         if let Some(caption) = joined(part) {
-            self.emit_caption(caption, PART, None)?;
+            let mut spare = whole.is_empty().then(|| spare.take()).flatten();
+            self.emit_caption(caption, PART, &mut spare)?;
         }
         self.emitter.image(image)?;
-        // A picture that had its own label leaves the float's to the
-        // caption, or a reference to the whole float would find nothing.
-        let mut rest = self
-            .floats
-            .first_mut()
-            .filter(|_| !whole.is_empty())
-            .and_then(|float| float.label.take());
+        if spare.is_none() && !whole.is_empty() {
+            spare = self
+                .floats
+                .iter_mut()
+                .filter(|float| !float.part && float.is_label_of(FloatKind::Figure))
+                .find_map(|float| float.label.take());
+        }
         for (index, caption) in whole.into_iter().enumerate() {
             let role = if index == 0 { "" } else { "figure" };
-            self.emit_caption(caption, role, rest.take())?;
+            self.emit_caption(caption, role, &mut spare)?;
         }
         Ok(())
     }
@@ -244,30 +241,32 @@ impl Walk<'_, '_> {
     pub(super) fn tabular(&mut self, body: &[Node]) -> Result<(), ParseError> {
         let parts = TableParts::of(body);
         // A `longtable` holds its caption and label in the body.
-        let mut lifted = Lifted::default();
+        let mut lifted = Lifted::new(FloatKind::Table);
         for part in [parts.head, parts.rows, parts.foot] {
             lift(part, &self.macros, &mut lifted);
         }
         // The caption over a head that is only printed on later pages says
         // "continued", unless there is no other.
-        let mut later = Lifted::default();
+        let mut later = Lifted::new(FloatKind::Table);
         lift(parts.columns_only, &self.macros, &mut later);
         if lifted.captions.is_empty() {
             lifted.captions = later.captions;
         }
-        lifted.label = lifted.label.or(later.label);
         lifted.claims.append(&mut later.claims);
 
         let (label, part, whole) = self.claim(FloatKind::Table);
-        let own = lifted.captions.into_iter();
-        let caption = joined(own.chain(part).chain(whole).collect());
-        let (caption, inner, notes) = match caption {
+        let own = lifted.label.or(later.label).or_else(|| {
+            let mut captions = lifted.captions.iter_mut();
+            captions.find_map(|caption| caption.label.take())
+        });
+        let captions = lifted.captions.into_iter().chain(part).chain(whole);
+        let (caption, inner, notes) = match joined(captions.collect()) {
             Some(caption) => (Some(caption.text), caption.label, caption.notes),
             None => (None, None, Vec::new()),
         };
         let table = Table {
             caption,
-            anchor_id: lifted.label.or(label).or(inner),
+            anchor_id: own.or(label).or(inner),
             ..Table::default()
         };
         emit_tabular(self.emitter, &self.macros, table, &parts)?;
@@ -299,34 +298,85 @@ fn joined(captions: Vec<Caption>) -> Option<Caption> {
     Some(first)
 }
 
-/// Read one caption; `None` when it prints nothing.
-fn read_caption(nodes: &[Node], stated: Option<FloatKind>, macros: &Macros) -> Option<Caption> {
-    // Notes of earlier text stay in front of the ones met here.
-    let earlier = macros.notes.take();
-    let mut inline = Inline::default();
-    flatten_into(nodes, macros, 0, &mut inline);
-    let notes = macros.notes.replace(earlier);
-    let (text, spans) = inline.take();
-    (!text.is_empty()).then(|| Caption {
-        text,
-        spans,
-        notes,
-        stated,
-        label: label_in(nodes, macros),
-        target: None,
-        role: "",
-    })
-}
-
 impl Lifted {
+    fn new(kind: FloatKind) -> Self {
+        Self {
+            kind,
+            captions: Vec::new(),
+            label: None,
+            claims: Vec::new(),
+            tokens: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+
     /// Take the nodes in `list` out of the walk.
     fn claim<T>(&mut self, list: &[T], macros: &Macros) {
         self.claims.push(macros.claim(list));
     }
+
+    /// Read one caption, and return its kind when it prints something.
+    fn caption(
+        &mut self,
+        nodes: &[Node],
+        stated: Option<FloatKind>,
+        macros: &Macros,
+    ) -> Option<FloatKind> {
+        // Notes of earlier text stay in front of the ones met here.
+        let earlier = macros.notes.take();
+        let mut inline = Inline::default();
+        flatten_into(nodes, macros, 0, &mut inline);
+        let notes = macros.notes.replace(earlier);
+        let (text, spans) = inline.take();
+        let label = label_in(nodes, macros);
+        if text.is_empty() {
+            self.label = self.label.take().or(label);
+            return None;
+        }
+        let order = self.captions.len();
+        let kind = stated.unwrap_or(self.kind);
+        self.tokens.push(Token::Caption(order));
+        self.captions.push(Caption {
+            text,
+            spans,
+            notes,
+            kind,
+            stated: stated.is_some(),
+            label,
+            order,
+            group: 0,
+        });
+        Some(kind)
+    }
+
+    /// Keep `key` for the caption right before it, else for the float.
+    /// False when both have a label.
+    fn keep_label(&mut self, key: String) -> bool {
+        let slot = match (self.tokens.last(), self.captions.last_mut()) {
+            (Some(Token::Caption(_)), Some(caption)) if caption.label.is_none() => {
+                &mut caption.label
+            }
+            _ => &mut self.label,
+        };
+        let free = slot.is_none();
+        slot.get_or_insert(key);
+        free
+    }
+
+    fn items(&mut self, shows: Shows) {
+        for (what, kind) in [
+            (Shows::PICTURE, FloatKind::Figure),
+            (Shows::TABLE, FloatKind::Table),
+        ] {
+            if shows.has(what) {
+                self.tokens.push(Token::Item(kind));
+            }
+        }
+    }
 }
 
 /// Lift the captions and the label of a float out of `nodes`, its body. A
-/// part with a caption of its own is left whole.
+/// part or a piece with a picture or a table of its own is left whole.
 fn lift(nodes: &[Node], macros: &Macros, lifted: &mut Lifted) {
     for node in nodes {
         match node {
@@ -347,22 +397,14 @@ fn lift(nodes: &[Node], macros: &Macros, lifted: &mut Lifted) {
                 };
                 lifted.claim(args, macros);
                 if let Some(text) = args.last() {
-                    lifted.captions.extend(read_caption(text, stated, macros));
+                    let step = lifted.caption(text, stated, macros);
+                    lifted.steps.push(step);
                 }
             }
             Node::Macro { name, args, .. } if name == "label" && !macros.is_claimed(args) => {
-                let Some(key) = label_key(args, macros) else {
-                    continue;
-                };
-                // Behind a `\captionof` it names what that caption names.
-                let slot = match lifted.captions.last_mut() {
-                    Some(caption) if caption.stated.is_some() && caption.label.is_none() => {
-                        &mut caption.label
-                    }
-                    _ => &mut lifted.label,
-                };
-                if slot.is_none() {
-                    *slot = Some(key);
+                if let Some(key) = label_key(args, macros)
+                    && lifted.keep_label(key)
+                {
                     lifted.claim(args, macros);
                 }
             }
@@ -382,34 +424,23 @@ fn lift(nodes: &[Node], macros: &Macros, lifted: &mut Lifted) {
                 }
                 lift(body, macros, lifted);
             }
-            _ => {}
+            Node::Macro { shows, .. } | Node::Environment { shows, .. } => lifted.items(*shows),
+            Node::Text(_) | Node::Tab | Node::Math { .. } => {}
         }
     }
 }
 
-/// True when the captions in an environment inside a float belong to that
-/// float and not to the environment itself.
+/// True when what is in an environment inside a float belongs to that float
+/// and not to the environment itself.
 fn is_transparent(name: &str, shows: Shows) -> bool {
     let base = name.trim_end_matches('*');
     if TABULAR_ENVS.contains(&base) {
         return false;
     }
     match float_env(base) {
-        Some((_, always)) => {
-            !shows.has(Shows::CAPTION)
-                || !(always || shows.has(Shows::PICTURE) || shows.has(Shows::TABLE))
-        }
-        None => true,
-    }
-}
-
-/// The key of a `\label` node, and its arguments.
-fn own_label<'n>(node: &'n Node, macros: &Macros) -> Option<(String, &'n [Vec<Node>])> {
-    match node {
-        Node::Macro { name, args, .. } if name == "label" && !macros.is_claimed(args) => {
-            label_key(args, macros).map(|key| (key, args.as_slice()))
-        }
-        _ => None,
+        Some((_, FloatScope::Whole | FloatScope::Part)) => false,
+        Some((_, FloatScope::Box)) => !shows.has_item(),
+        Some((_, FloatScope::Aligned)) | None => true,
     }
 }
 

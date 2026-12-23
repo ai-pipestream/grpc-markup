@@ -32,13 +32,18 @@ impl Shows {
         self.0 & what.0 != 0
     }
 
+    /// A picture or a table.
+    pub(super) fn has_item(self) -> bool {
+        self.has(Self::PICTURE) || self.has(Self::TABLE)
+    }
+
     /// What a macro call holds.
     pub(super) fn in_macro(name: &str, args: &[Vec<Node>]) -> Self {
         let own = if matches!(name, "caption" | "captionof") {
             Self::CAPTION.with(Self::BLOCK)
         } else if is_picture(name) {
             Self::PICTURE.with(Self::BLOCK)
-        } else if matches!(name, "title" | "author" | "footnote")
+        } else if matches!(name, "title" | "author")
             || SUB_FLOATS.contains(&name)
             || HEADINGS.iter().any(|(heading, _)| *heading == name)
         {
@@ -51,15 +56,20 @@ impl Shows {
 
     /// What an environment holds.
     pub(super) fn in_environment(name: &str, body: &[Node]) -> Self {
-        let own = if TABULAR_ENVS.contains(&name.trim_end_matches('*')) {
-            Self::TABLE.with(Self::BLOCK)
+        let inner = Self::of(body);
+        if TABULAR_ENVS.contains(&name.trim_end_matches('*')) {
+            // A picture in a cell makes no block, so a caption that waits for
+            // one would name nothing: it is the caption of the table.
+            Self(inner.0 & !Self::PICTURE.0)
+                .with(Self::TABLE)
+                .with(Self::BLOCK)
         } else {
-            Self::BLOCK
-        };
-        own.with(Self::of(body))
+            inner.with(Self::BLOCK)
+        }
     }
 
-    fn of(nodes: &[Node]) -> Self {
+    /// What a list of nodes holds.
+    pub(super) fn of(nodes: &[Node]) -> Self {
         nodes.iter().fold(Self::default(), |all, node| match node {
             Node::Group(inner) => all.with(Self::of(inner)),
             Node::Macro { shows, .. } | Node::Environment { shows, .. } => all.with(*shows),

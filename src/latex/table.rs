@@ -2,13 +2,18 @@
 
 //! LaTeX `tabular` column specification and row builder helpers.
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::parse::{Emitter, ParseError, Table};
 use crate::proto::v1 as pb;
 use crate::spans::Inline;
 use crate::table_spans::{MAX_CARRIED_SPANS, MAX_COLSPAN, MAX_ROWSPAN};
 
 use super::flatten::{flatten_into, flatten_macro, flatten_nodes};
-use super::macros::{Macros, scan_balanced_brace};
+use super::macros::{
+    Macros, scan_balanced_brace, scan_balanced_bracket, skip_ws_and_comments, strip_latex_comments,
+    substitute_macro_body,
+};
 use super::parser::Node;
 use super::vocab::{BARE_IGNORED, LONGTABLE_MARKS, ignored_spec, is_table_color, is_table_rule};
 
@@ -22,7 +27,9 @@ pub(super) struct TableParts<'n> {
     spec: Option<&'n [Node]>,
     pub(super) head: &'n [Node],
     /// The head of later pages, when the first page has one of its own with
-    /// no row in it: the columns would go unnamed without this one.
+    /// no row in it: the columns would go unnamed without this one. Only its
+    /// rows of several cells name columns; one that spans the page says
+    /// "continued".
     pub(super) columns_only: &'n [Node],
     pub(super) rows: &'n [Node],
     pub(super) foot: &'n [Node],
@@ -92,13 +99,21 @@ pub(super) fn emit_tabular(
     mut table: Table,
     parts: &TableParts<'_>,
 ) -> Result<(), ParseError> {
-    table.columns = parts.spec.map(column_specs).unwrap_or_default();
+    table.columns = parts
+        .spec
+        .map(|spec| column_specs(spec, &macros.columns))
+        .unwrap_or_default();
+    let one_column = table.columns.len() == 1;
     emitter.table_start(table)?;
     let mut grid = GridBuilder::default();
-    for head in [parts.head, parts.columns_only] {
-        read_rows(macros, &mut grid, head);
-        grid.end_row(false);
+    read_rows(macros, &mut grid, parts.head);
+    grid.end_row(false);
+    for row in parts.columns_only.split_inclusive(is_row_end) {
+        if one_column || row.iter().any(|node| parts_cells(node, macros)) {
+            read_rows(macros, &mut grid, row);
+        }
     }
+    grid.end_row(false);
     let head_rows = grid.rows.len();
     for rows in [parts.rows, parts.foot] {
         read_rows(macros, &mut grid, rows);
@@ -113,6 +128,19 @@ pub(super) fn emit_tabular(
         }
     }
     emitter.table_end()
+}
+
+fn is_row_end(node: &Node) -> bool {
+    matches!(node, Node::Macro { name, .. } if matches!(name.as_str(), "\\" | "tabularnewline"))
+}
+
+/// True for what stands between two cells, or for a macro that may hold it.
+fn parts_cells(node: &Node, macros: &Macros) -> bool {
+    match node {
+        Node::Tab => true,
+        Node::Macro { name, .. } => macros.overrides(name),
+        _ => false,
+    }
 }
 
 /// Read the cells of `nodes` into `grid`.
@@ -157,45 +185,149 @@ fn read_rows(macros: &Macros, grid: &mut GridBuilder, nodes: &[Node]) {
     }
 }
 
+/// The column types a document declares with `\newcolumntype`: the letter or
+/// sign, how many arguments it takes, and the preamble it stands for.
+pub(super) type ColumnTypes = HashMap<char, (u8, String)>;
+
+/// Collect the `\newcolumntype{X}[n]{preamble}` declarations of `text`.
+pub(super) fn collect_column_types(text: &str) -> ColumnTypes {
+    const KEYWORD: &str = "\\newcolumntype";
+    let mut types = ColumnTypes::new();
+    let mut rest = text;
+    while let Some(hit) = rest.find(KEYWORD) {
+        rest = &rest[hit + KEYWORD.len()..];
+        let mut after = rest.trim_start();
+        let Some(name) = next_group(&mut after) else {
+            if after.starts_with('{') {
+                // Unbalanced to the end of the input; so is every later one.
+                break;
+            }
+            continue;
+        };
+        rest = after;
+        let mut count = 0;
+        if let Some((number, tail)) = scan_balanced_bracket(after.trim_start()) {
+            count = number.trim().parse().unwrap_or(0);
+            after = tail;
+        }
+        let after = &mut skip_ws_and_comments(after);
+        let mut letters = name.trim().chars();
+        if let (Some(letter), None) = (letters.next(), letters.next())
+            && let Some(preamble) = next_group(after)
+        {
+            types.insert(letter, (count, strip_latex_comments(preamble)));
+            rest = after;
+        }
+    }
+    types
+}
+
 /// The column geometry a `tabular` preamble declares, one entry per
 /// column. Rules (`|`), spacing (`@{...}`) and cell decorators (`>{...}`)
-/// are not columns and are skipped. Every letter is a column: besides those
-/// of the kernel, packages (`X`, `L`, `S`) and documents define their own.
-pub(super) fn column_specs(spec: &[Node]) -> Vec<pb::ColumnSpec> {
-    let mut columns = Vec::new();
-    read_columns(&spec_text(spec), &mut columns);
-    columns
+/// are not columns and are skipped. A type the document declares is read as
+/// the preamble it stands for, which may hold several columns or none. Any
+/// other letter is a column, since packages (`X`, `L`, `S`) define theirs.
+pub(super) fn column_specs(spec: &[Node], types: &ColumnTypes) -> Vec<pb::ColumnSpec> {
+    let mut reader = PreambleReader {
+        types,
+        expansions: MAX_PREAMBLE_EXPANSIONS,
+        depth: 0,
+        columns: Vec::new(),
+    };
+    reader.read(&spec_text(spec));
+    reader.columns
 }
 
 /// The most columns a `*{n}{...}` may repeat a table to.
 const MAX_REPEATED_COLUMNS: usize = MAX_COLSPAN as usize;
 
-fn read_columns(mut text: &str, columns: &mut Vec<pb::ColumnSpec>) {
-    while let Some(c) = text.chars().next() {
-        text = &text[c.len_utf8()..];
-        match c {
-            '@' | '>' | '<' | '!' => {
-                next_group(&mut text);
+/// How many declared column types one preamble may expand.
+const MAX_PREAMBLE_EXPANSIONS: usize = MAX_REPEATED_COLUMNS;
+
+/// How deep column types may expand to each other.
+const MAX_PREAMBLE_DEPTH: usize = 16;
+
+/// The longest preamble one column type may expand to.
+const MAX_PREAMBLE_BYTES: usize = 4096;
+
+struct PreambleReader<'m> {
+    types: &'m ColumnTypes,
+    expansions: usize,
+    depth: usize,
+    columns: Vec<pb::ColumnSpec>,
+}
+
+impl PreambleReader<'_> {
+    fn read(&mut self, mut text: &str) {
+        while let Some(c) = text.chars().next() {
+            if self.depth > 0 && self.columns.len() >= MAX_REPEATED_COLUMNS {
+                return;
             }
-            '*' => {
-                let count = next_group(&mut text).and_then(|n| n.trim().parse::<usize>().ok());
-                let mut once = Vec::new();
-                read_columns(next_group(&mut text).unwrap_or_default(), &mut once);
-                let room = MAX_REPEATED_COLUMNS.saturating_sub(columns.len());
-                let wanted = count.unwrap_or(1).saturating_mul(once.len());
-                let kept = wanted.min(room.max(once.len()));
-                columns.extend(once.iter().cycle().take(kept).cloned());
+            let from_here = text;
+            text = &text[c.len_utf8()..];
+            if self.expand(c, &mut text) {
+                continue;
             }
-            // An option (`S[table-format=2.1]`) or a length macro.
-            '[' => text = text.split_once(']').map_or("", |(_, tail)| tail),
-            '\\' => {
-                let letters = text.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-                text = letters;
+            match c {
+                '@' | '>' | '<' | '!' => {
+                    next_group(&mut text);
+                }
+                '*' => {
+                    let count = next_group(&mut text).and_then(|n| n.trim().parse::<usize>().ok());
+                    let outer = std::mem::take(&mut self.columns);
+                    self.read(next_group(&mut text).unwrap_or_default());
+                    let once = std::mem::replace(&mut self.columns, outer);
+                    let room = MAX_REPEATED_COLUMNS.saturating_sub(self.columns.len());
+                    let wanted = count.unwrap_or(1).saturating_mul(once.len());
+                    let kept = wanted.min(room.max(once.len()));
+                    self.columns.extend(once.iter().cycle().take(kept).cloned());
+                }
+                // An option (`S[table-format=2.1]`) or a length macro.
+                '[' => text = text.split_once(']').map_or("", |(_, tail)| tail),
+                '\\' => text = text.trim_start_matches(|c: char| c.is_ascii_alphabetic()),
+                // An argument of something that is no column.
+                '{' => {
+                    text = from_here;
+                    if next_group(&mut text).is_none() {
+                        text = "";
+                    }
+                }
+                // `V{3}` is a rule so many times as thick.
+                'V' if starts_with_number(text) => {
+                    next_group(&mut text);
+                }
+                c if c.is_ascii_alphabetic() => self.columns.push(column(c, &mut text)),
+                _ => {}
             }
-            c if c.is_ascii_alphabetic() => columns.push(column(c, &mut text)),
-            _ => {}
         }
     }
+
+    /// Read what a type of the document stands for; false when `c` is none.
+    fn expand(&mut self, c: char, text: &mut &str) -> bool {
+        let Some((count, preamble)) = self.types.get(&c) else {
+            return false;
+        };
+        if self.expansions == 0 || self.depth >= MAX_PREAMBLE_DEPTH {
+            return false;
+        }
+        let arguments: Vec<String> = (0..*count)
+            .map_while(|_| next_group(text).map(str::to_owned))
+            .collect();
+        let expanded = substitute_macro_body(preamble, &arguments);
+        if expanded.len() > MAX_PREAMBLE_BYTES {
+            return false;
+        }
+        self.expansions -= 1;
+        self.depth += 1;
+        self.read(&expanded);
+        self.depth -= 1;
+        true
+    }
+}
+
+/// True for a group that holds a number and no unit.
+fn starts_with_number(mut text: &str) -> bool {
+    next_group(&mut text).is_some_and(|inner| inner.trim().parse::<f32>().is_ok())
 }
 
 /// The column a letter declares, with the groups behind it.
@@ -283,14 +415,15 @@ struct GridBuilder {
     rows: Vec<Vec<pb::TableCell>>,
     /// Cells ended in this row, placeholders included.
     ended: u32,
-    /// Cells that span down past their own row.
-    lanes: Vec<Lane>,
+    /// Cells that span down past their own row, by the first column they
+    /// cover. No two cover the same column.
+    lanes: BTreeMap<u32, Lane>,
+    /// The first row at which one of them has ended.
+    next_end: usize,
 }
 
 /// A cell that spans down over later rows.
 struct Lane {
-    /// First column covered.
-    start: u32,
     /// One past the last column covered.
     end: u32,
     /// First row no longer covered.
@@ -342,22 +475,20 @@ impl GridBuilder {
         }
         // A cell with text under a `\multirow` that states too many rows
         // prints where it stands, so the cell above ends before it.
-        let rows = &mut self.rows;
-        self.lanes.retain(|lane| {
-            let hit = lane.cell.0 < row && lane.start < end && start < lane.end;
-            if hit {
-                let (above, place) = lane.cell;
-                rows[above][place].row_span = u32::try_from(row - above).unwrap_or(1);
-            }
-            !hit
-        });
+        while let Some((&at, lane)) = self.lanes.range(..end).next_back()
+            && lane.end > start
+        {
+            let (above, place) = lane.cell;
+            self.rows[above][place].row_span = u32::try_from(row - above).unwrap_or(1);
+            self.lanes.remove(&at);
+        }
         if row_span > 1 && self.lanes.len() < MAX_CARRIED_SPANS {
-            self.lanes.push(Lane {
-                start,
-                end,
-                until: row + row_span as usize,
-                cell: (row, self.cells.len()),
-            });
+            let until = row + row_span as usize;
+            if self.lanes.is_empty() || until < self.next_end {
+                self.next_end = until;
+            }
+            let cell = (row, self.cells.len());
+            self.lanes.insert(start, Lane { end, until, cell });
         }
         self.cells.push(pb::TableCell {
             column_index: start,
@@ -372,16 +503,14 @@ impl GridBuilder {
 
     /// True when cells of earlier rows cover every column of `start..end`.
     fn is_covered(&self, start: u32, end: u32) -> bool {
-        let row = self.rows.len();
         let mut at = start;
         while at < end {
-            let Some(lane) = self
-                .lanes
-                .iter()
-                .find(|lane| lane.cell.0 < row && (lane.start..lane.end).contains(&at))
-            else {
+            let Some((_, lane)) = self.lanes.range(..=at).next_back() else {
                 return false;
             };
+            if lane.end <= at {
+                return false;
+            }
             at = lane.end;
         }
         true
@@ -394,7 +523,7 @@ impl GridBuilder {
         if !self.cell.is_empty() || self.ended > 0 || self.spans != (0, 0) {
             self.finish_cell();
         }
-        let covered = self.ended > 0 || (written && self.is_covered(0, 1));
+        let covered = self.ended > 0 || (written && !self.lanes.is_empty());
         self.column = 0;
         self.ended = 0;
         if self.cells.is_empty() && !covered {
@@ -402,7 +531,11 @@ impl GridBuilder {
         }
         self.rows.push(std::mem::take(&mut self.cells));
         let row = self.rows.len();
-        self.lanes.retain(|lane| lane.until > row);
+        if self.next_end <= row {
+            self.lanes.retain(|_, lane| lane.until > row);
+            let ends = self.lanes.values().map(|lane| lane.until);
+            self.next_end = ends.min().unwrap_or(0);
+        }
     }
 
     /// The rows of the table. No span leaves it.

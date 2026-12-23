@@ -5,7 +5,7 @@ use crate::spans::Inline;
 
 use super::flatten::{clean_math, flatten_into};
 use super::macros::CustomMacro;
-use super::table::column_specs;
+use super::table::{ColumnTypes, column_specs};
 use super::*;
 
 fn flat(latex: &str) -> String {
@@ -290,7 +290,7 @@ fn a_column_specification_is_geometry_rather_than_something_to_skip() {
         panic!("one group, got {nodes:?}");
     };
     assert_eq!(
-        column_specs(spec)
+        column_specs(spec, &ColumnTypes::new())
             .iter()
             .map(|column| column.align)
             .collect::<Vec<_>>(),
@@ -305,7 +305,7 @@ fn a_column_specification_is_geometry_rather_than_something_to_skip() {
     let Some(Node::Group(spec)) = nodes.first() else {
         panic!("one group");
     };
-    let columns = column_specs(spec);
+    let columns = column_specs(spec, &ColumnTypes::new());
     assert_eq!(columns.len(), 2);
     assert_eq!(columns[1].align, pb::Alignment::Justify as i32);
     assert_eq!(columns[1].width.as_deref(), Some("5cm"));
