@@ -44,6 +44,8 @@ struct Caption {
     label: Option<String>,
     /// True without a number: often a note under the picture or its source.
     starred: bool,
+    /// True without a number where every item has a numbered one.
+    beside: bool,
     /// Its place among the captions of the float.
     order: usize,
     /// Which picture or table of its kind it goes with.
@@ -227,6 +229,10 @@ impl Walk<'_, '_> {
         let mut label = None;
         for float in self.floats.iter_mut().rev() {
             let mut captions = float.claim(kind);
+            if kind == FloatKind::Figure && !float.part {
+                // The picture takes the first one.
+                captions.sort_by_key(|caption| caption.beside);
+            }
             if label.is_none() {
                 label = captions
                     .iter_mut()
@@ -420,6 +426,7 @@ impl<'n> Lifted<'n> {
             role,
             label,
             starred,
+            beside: false,
             order,
             item: 0,
         });
@@ -492,6 +499,27 @@ fn lift<'n>(nodes: &'n [Node], macros: &Macros, lifted: &mut Lifted<'n>) {
             Node::Text(_) | Node::Tab | Node::Math { .. } => {}
         }
     }
+}
+
+/// True when [`lift`] finds a caption in `nodes`, the body of a box: one in
+/// a box inside it that has a picture is not its own.
+fn has_own_caption(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Macro { shows, .. } | Node::Environment { shows, .. }
+            if !shows.has(Shows::CAPTION) =>
+        {
+            false
+        }
+        Node::Macro { name, args, .. } => {
+            matches!(name.as_str(), "caption" | "captionof")
+                || (box_spec(name).is_some() && args.iter().any(|arg| has_own_caption(arg)))
+        }
+        Node::Environment {
+            name, body, shows, ..
+        } => is_transparent(name, *shows) && has_own_caption(body),
+        Node::Group(inner) => has_own_caption(inner),
+        Node::Text(_) | Node::Tab | Node::Math { .. } => false,
+    })
 }
 
 /// The type a `\captionof` names.

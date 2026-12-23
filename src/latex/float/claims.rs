@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use super::{Caption, Lifted, Token};
+use super::{Caption, Lifted, Token, has_own_caption};
 use crate::latex::parser::Node;
 use crate::latex::shows::Shows;
 use crate::latex::vocab::{FloatKind, FloatScope, TABULAR_ENVS, float_env, is_picture};
@@ -289,7 +289,15 @@ impl Lifted<'_> {
     /// do not state their type are of that of their item.
     fn match_up(&mut self, both: bool, named: impl Fn(FloatKind) -> Target) {
         // One caption and one thing to show, as most floats have.
-        if self.captions.is_empty() || (self.captions.len() == 1 && self.tokens.len() < 3) {
+        let in_boxes = |token: &Token<'_>| match token {
+            Token::Items(node) => Shows::any(std::slice::from_ref(*node), Shows::CAPTION),
+            Token::Caption(_) | Token::Blank(_) => false,
+        };
+        if self.captions.is_empty()
+            || (self.captions.len() == 1
+                && self.tokens.len() < 3
+                && !self.tokens.iter().any(in_boxes))
+        {
             return;
         }
         let line = self.line();
@@ -321,6 +329,8 @@ impl Lifted<'_> {
                 places.push((*kind, *place));
             }
         }
+        let numbered = |slot: &&Slot| matches!(slot, Slot::Caption { starred: false, .. });
+        let paired = line.iter().filter(numbered).count() == places.len();
         let captions = line.iter().filter_map(|slot| match slot {
             Slot::Caption { order, .. } => Some(*order),
             Slot::Item { .. } => None,
@@ -334,6 +344,7 @@ impl Lifted<'_> {
                             caption.kind = place.0;
                         }
                         caption.item = place.1;
+                        caption.beside = paired && caption.starred;
                     }
                 }
                 (Some(order), None) => self.captions[order].item = LOOSE,
@@ -373,7 +384,8 @@ fn items_in(nodes: &[Node], captioned: bool, counts: &mut (usize, usize), line: 
                 } else {
                     let scope = float_env(base).map(|(_, scope)| scope);
                     let boxed = matches!(scope, Some(FloatScope::Whole | FloatScope::Box));
-                    let captioned = captioned || (boxed && shows.has(Shows::CAPTION));
+                    let captioned =
+                        captioned || (boxed && shows.has(Shows::CAPTION) && has_own_caption(body));
                     items_in(body, captioned, counts, line);
                     continue;
                 }

@@ -854,3 +854,37 @@ async fn a_picture_that_makes_no_block_is_not_one_of_the_float() {
         ["a Sub icon ", "b B ", "c C ", "d Box icon ", "e E ", "f F "]
     );
 }
+
+#[tokio::test]
+async fn a_picture_takes_its_numbered_caption_before_one_without_a_number() {
+    let events = body(
+        r"\begin{figure}\caption*{Title}\includegraphics{a}\caption{A}\label{a}\end{figure}
+\begin{figure}\captionof{table}{T}\label{t}\begin{tabular}{l}1\end{tabular}\caption*{Source}
+\includegraphics{b}\caption{B}\label{b}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&events), ["a A a", "b B b"]);
+    assert_eq!(
+        roles(&events),
+        [
+            ("", "A"),
+            ("figure", "Title"),
+            ("", "B"),
+            ("figure", "Source")
+        ]
+        .map(|(role, text)| (role.to_owned(), text.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn a_box_around_a_captioned_box_has_no_caption_by_that() {
+    let events = body(
+        r"\begin{figure}\begin{minipage}{6cm}
+\begin{minipage}{3cm}\includegraphics{a}\caption{A}\end{minipage}
+\includegraphics{b}\end{minipage}\caption{B}\label{b}\end{figure}
+\begin{figure}\begin{minipage}{6cm}\begin{center}\includegraphics{c}\caption{C}\end{center}
+\end{minipage}\begin{minipage}{6cm}\includegraphics{d}\end{minipage}\caption{D}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&events), ["a A ", "b B b", "c C ", "d D "]);
+}
