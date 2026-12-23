@@ -597,6 +597,7 @@ async fn a_client_that_stops_reading_gets_deadline_exceeded_not_ok() {
     const PARAGRAPHS: usize = 50_000;
     let document: String = (0..PARAGRAPHS).map(|n| format!("p{n}\n\n")).collect();
     let service = MarkupGrpc::new().with_consumer_stall(std::time::Duration::from_millis(200));
+    let metrics = service.metrics();
     let mut client = common::client_with(service).await;
     let requests = common::frames(&document, options(pb::MarkupFormat::Markdown), 64 * 1024);
     let mut stream = client
@@ -609,9 +610,15 @@ async fn a_client_that_stops_reading_gets_deadline_exceeded_not_ok() {
         .await
         .expect("the first event arrives")
         .expect("an event");
-    // Stop reading long enough for the windows and the channel to fill and
-    // the stall allowance to pass several times over.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // Read nothing until the windows and the channel are full and the stall
+    // allowance has passed, however long that takes on a busy machine.
+    tokio::time::timeout(CALL_TIMEOUT, async {
+        while metrics.parses_failed.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the parse gives up");
     let ended = tokio::time::timeout(CALL_TIMEOUT, async {
         loop {
             match stream.message().await {
