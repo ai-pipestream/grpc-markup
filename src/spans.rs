@@ -168,6 +168,12 @@ impl Mark {
     }
 }
 
+/// What no space follows.
+const OPENING: &str = "([{“‘«„¿¡（［｛「『【〈《";
+
+/// What no space comes before.
+const CLOSING: &str = ",.;:!?)]}%…”’»，．；：！？、。）］｝」』】〉》";
+
 /// One inline text being flattened, with the runs recorded.
 #[derive(Debug, Default)]
 pub struct Inline {
@@ -208,7 +214,7 @@ impl Inline {
             && let Some(next) = text.chars().next()
         {
             self.parted = false;
-            self.pending_space |= next.is_alphanumeric();
+            self.pending_space |= !CLOSING.contains(next);
         }
         if self.open_links == 0 && !text.trim().is_empty() {
             self.outside = true;
@@ -262,10 +268,10 @@ impl Inline {
         self.pending_space = !self.buf.is_empty();
     }
 
-    /// Record that a picture stands between two words. It parts them, but not
-    /// a word from the punctuation that closes or opens at it.
+    /// Record that a picture stands here. It parts the text on its two sides,
+    /// but leaves no space behind what opens or before what closes.
     pub fn part(&mut self) {
-        self.parted = self.buf.ends_with(|last: char| !"([{“‘«„¿¡".contains(last));
+        self.parted = self.buf.ends_with(|last: char| !OPENING.contains(last));
     }
 
     /// True when nothing visible has been pushed yet: whitespace and line

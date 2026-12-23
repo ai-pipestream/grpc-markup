@@ -490,6 +490,7 @@ async fn a_picture_parts_the_words_on_its_two_sides() {
         r#"<svg viewBox="0 0 24 24"><path d="M0 0h9"/></svg>"#,
         "<object data=c.png type=image/png></object>",
         "<embed src=c.png>",
+        "<picture>\n<source srcset=q.webp>\n<img src=b.png>\n</picture>",
     ] {
         for (before, after, expected) in [
             ("<span>Photo</span>", "<span>Ann</span>", "Photo Ann"),
@@ -498,6 +499,11 @@ async fn a_picture_parts_the_words_on_its_two_sides() {
             ("Ann (", "<b>flag</b>", "Ann (flag"),
             ("(Ann", ")", "(Ann)"),
             ("Photo", " Ann", "Photo Ann"),
+            ("Figure 1", "(detail)", "Figure 1 (detail)"),
+            ("Skyline", "<b>© Ann</b>", "Skyline © Ann"),
+            ("Skyline", "– Ann", "Skyline – Ann"),
+            ("He said", "“yes”", "He said “yes”"),
+            ("「", "東京", "「東京"),
             ("", "Ann", "Ann"),
         ] {
             let figure = format!(
