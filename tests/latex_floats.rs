@@ -861,17 +861,20 @@ async fn a_picture_takes_its_numbered_caption_before_one_without_a_number() {
     let events = body(
         r"\begin{figure}\caption*{Title}\includegraphics{a}\caption{A}\label{a}\end{figure}
 \begin{figure}\captionof{table}{T}\label{t}\begin{tabular}{l}1\end{tabular}\caption*{Source}
-\includegraphics{b}\caption{B}\label{b}\end{figure}",
+\includegraphics{b}\caption{B}\label{b}\end{figure}
+\begin{figure}\caption*{Note}\caption{C}\includegraphics{c}\includegraphics{d}\end{figure}",
     )
     .await;
-    assert_eq!(pictures_of(&events), ["a A a", "b B b"]);
+    assert_eq!(pictures_of(&events), ["a A a", "b B b", "c C ", "d  "]);
     assert_eq!(
         roles(&events),
         [
             ("", "A"),
             ("figure", "Title"),
             ("", "B"),
-            ("figure", "Source")
+            ("figure", "Source"),
+            ("", "C"),
+            ("figure", "Note")
         ]
         .map(|(role, text)| (role.to_owned(), text.to_owned()))
     );

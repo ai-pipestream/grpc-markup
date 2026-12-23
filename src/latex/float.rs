@@ -44,7 +44,8 @@ struct Caption {
     label: Option<String>,
     /// True without a number: often a note under the picture or its source.
     starred: bool,
-    /// True without a number where every item has a numbered one.
+    /// True without a number where every item has a numbered one, or all
+    /// captions are at the first item.
     beside: bool,
     /// Its place among the captions of the float.
     order: usize,

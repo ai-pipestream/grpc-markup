@@ -330,7 +330,9 @@ impl Lifted<'_> {
             }
         }
         let numbered = |slot: &&Slot| matches!(slot, Slot::Caption { starred: false, .. });
-        let paired = line.iter().filter(numbered).count() == places.len();
+        let count = line.iter().filter(numbered).count();
+        let whole = items.iter().all(|item| *item == Some(0));
+        let paired = whole || count == places.len();
         let captions = line.iter().filter_map(|slot| match slot {
             Slot::Caption { order, .. } => Some(*order),
             Slot::Item { .. } => None,
