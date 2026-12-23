@@ -26,6 +26,8 @@ use crate::{COLLECTOR, VERSION, asciidoc, boxnote, docling_json, html, latex, ma
 
 mod table;
 
+use table::OpenTable;
+
 /// Upper bound on distinct aggregated warnings kept for one parse.
 ///
 /// Warnings aggregate by (code, message), so a normal document produces a
@@ -402,8 +404,7 @@ pub struct Emitter<'a> {
     warnings_unlisted: u64,
     /// Tables opened so far, for minting `table_ref`s.
     tables_opened: u64,
-    /// The open table: (ref, rows sent, widest row after span expansion).
-    open_table: Option<(String, u32, u32)>,
+    open_table: Option<OpenTable>,
     /// The event-driven fold, when the caller asked for a Document.
     fold: Option<DocumentFold>,
     /// A fold that ingests a whole Document ([`docling_json`]) sets the

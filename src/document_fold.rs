@@ -114,6 +114,10 @@ pub struct DocumentFold {
     /// The picture a caption could still bind to, or the caption a picture
     /// could still claim: the item before this one, when it was either.
     adjacent: Adjacent,
+    /// Whether the format's fold ends every row span within the rows its
+    /// source wrote, so that a span past the last row sent is a statement
+    /// about rows and not a claim to clamp.
+    spans_stay_in_table: bool,
 }
 
 /// What the previous event left for a caption or a picture to bind to.
@@ -184,6 +188,7 @@ impl DocumentFold {
             anchors: BTreeMap::new(),
             pending_refs: Vec::new(),
             adjacent: Adjacent::Nothing,
+            spans_stay_in_table: false,
         }
     }
 
@@ -345,6 +350,7 @@ impl DocumentFold {
     /// `MarkupInfo` names the document and the format that mapped it.
     fn on_info(&mut self, info: &pb::MarkupInfo) {
         let format = pb::MarkupFormat::try_from(info.format).unwrap_or_default();
+        self.spans_stay_in_table = format == pb::MarkupFormat::Html;
         let model = model_name(format);
         if !model.is_empty() {
             self.source.model = Some(model.to_owned());

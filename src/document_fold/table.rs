@@ -135,7 +135,7 @@ impl DocumentFold {
         // flat list, which densification keeps in source order, so a cell
         // run can name its own position before the table has an arena
         // index.
-        let row_index = table.rows.len();
+        let row_index = open_row(&mut table.rows, row.row_index);
         let flat_base = table.cell_count;
         let mut cells = Vec::with_capacity(row.cells.len());
         for (position, cell) in row.cells.iter().enumerate() {
@@ -149,7 +149,7 @@ impl DocumentFold {
                         .push((flat_base + position, span, key.clone()));
                 }
             }
-            let mut doc_cell = source_cell(cell, row_index, row.is_header || cell.is_header);
+            let mut doc_cell = source_cell(cell, row_index, row.is_header);
             if let Some(group) = rich[position] {
                 table.cell_groups.push(group);
                 doc_cell.r#ref = Some(reference(&format!("#/groups/{group}")));
@@ -169,6 +169,18 @@ impl DocumentFold {
         }
         let pending = self.table.take().expect("checked just above");
         self.append_table(pending);
+    }
+
+    /// Add the rows without cells that end a table. No later `row_index`
+    /// can skip them, so the spans that reach them say they are there,
+    /// where the format's fold never lets a span leave the table.
+    fn close_rows(&self, rows: &mut Vec<Vec<doc::TableCell>>) {
+        if !self.spans_stay_in_table {
+            return;
+        }
+        let end = rows.iter().flatten().map(|cell| cell_footprint(cell).0.end);
+        let end = end.max().unwrap_or(0).max(rows.len());
+        rows.resize_with(end, Vec::new);
     }
 
     /// Give the finished table its arena slot and link it in.
@@ -196,7 +208,9 @@ impl DocumentFold {
                 key,
             ));
         }
-        let mut data = dense_table_data(pending.rows);
+        let mut rows = pending.rows;
+        self.close_rows(&mut rows);
+        let mut data = dense_table_data(rows);
         data.columns = pending.columns;
         item.data = Some(data);
         let self_ref = item.self_ref.clone();
@@ -327,7 +341,7 @@ impl DocumentFold {
             // The same positions the streamed table hands its cells: the
             // row's place among the rows kept, and the cell's place in the
             // flat list, which densification keeps in source order.
-            let row_index = rows.len();
+            let row_index = open_row(&mut rows, row.row_index);
             let mut row_cells = Vec::with_capacity(row.cells.len());
             for (position, cell) in row.cells.iter().enumerate() {
                 // The same run bookkeeping the streamed table does, except
@@ -350,7 +364,7 @@ impl DocumentFold {
                         ));
                     }
                 }
-                let mut doc_cell = source_cell(cell, row_index, row.is_header || cell.is_header);
+                let mut doc_cell = source_cell(cell, row_index, row.is_header);
                 if !cell.blocks.is_empty() {
                     let group = self.rich_cell_group(&cell.blocks);
                     let group_ref = format!("#/groups/{group}");
@@ -363,6 +377,7 @@ impl DocumentFold {
             flat_base += row_cells.len();
             rows.push(row_cells);
         }
+        self.close_rows(&mut rows);
         item.data = Some(dense_table_data(rows));
         self.document.tables[index] = item;
         self.link_child(parent, &self_ref);
@@ -373,7 +388,7 @@ impl DocumentFold {
 /// row's place among the rows kept, its column the one the wire placed it
 /// at, its spans as declared. [`dense_table_data`] settles the ask against
 /// the other cells once the table's shape is known.
-fn source_cell(cell: &pb::TableCell, row: usize, header: bool) -> doc::TableCell {
+fn source_cell(cell: &pb::TableCell, row: usize, header_row: bool) -> doc::TableCell {
     let row_span = int(cell.row_span.max(1));
     let col_span = int(cell.column_span.max(1));
     let start_row = int_from_usize(row);
@@ -386,14 +401,25 @@ fn source_cell(cell: &pb::TableCell, row: usize, header: bool) -> doc::TableCell
         start_col_offset_idx: start_col,
         end_col_offset_idx: start_col.saturating_add(col_span),
         text: cell.text.clone(),
-        // A cell is a header when its row is one or when the source marked
-        // the cell itself.
-        column_header: header,
+        // A header row heads its columns; a header cell among data cells
+        // heads its row.
+        column_header: header_row,
+        row_header: cell.is_header && !header_row,
         spans: doc_spans(&cell.spans),
         align: horizontal(cell.align).map(|align| align as i32),
         valign: vertical(cell.valign).map(|valign| valign as i32),
         ..doc::TableCell::default()
     }
+}
+
+/// The offset the row the wire calls `row_index` has among `rows`, after
+/// adding the rows the index skips: rows that hold no cells of their own.
+fn open_row(rows: &mut Vec<Vec<doc::TableCell>>, row_index: u32) -> usize {
+    let at = usize::try_from(row_index).unwrap_or(usize::MAX);
+    if at > rows.len() {
+        rows.resize_with(at, Vec::new);
+    }
+    rows.len()
 }
 
 /// The rows and the columns a cell's offsets cover, as half-open ranges.
