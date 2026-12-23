@@ -137,7 +137,7 @@ fn is_row_end(node: &Node) -> bool {
 /// True for what stands between two cells, or for a macro that may hold it.
 fn parts_cells(node: &Node, macros: &Macros) -> bool {
     match node {
-        Node::Tab => true,
+        Node::Cells(_) => true,
         Node::Macro { name, .. } => macros.overrides(name),
         _ => false,
     }
@@ -147,7 +147,14 @@ fn parts_cells(node: &Node, macros: &Macros) -> bool {
 fn read_rows(macros: &Macros, grid: &mut GridBuilder, nodes: &[Node]) {
     for node in nodes {
         match node {
-            Node::Tab => grid.finish_cell(),
+            Node::Cells(cells) => {
+                for (at, text) in cells.split('&').enumerate() {
+                    if at > 0 {
+                        grid.finish_cell();
+                    }
+                    grid.cell.push(text);
+                }
+            }
             Node::Text(text) => grid.cell.push(text),
             Node::Macro {
                 name,
@@ -442,7 +449,8 @@ fn spec_text(nodes: &[Node]) -> String {
                 out.push_str(text);
                 out.push('$');
             }
-            Node::Tab | Node::Environment { .. } => {}
+            Node::Cells(cells) => out.extend(cells.split('&')),
+            Node::Environment { .. } => {}
         }
     }
     out

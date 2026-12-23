@@ -109,7 +109,7 @@ impl Shows {
         nodes.iter().fold(Self::default(), |all, node| match node {
             Node::Group(inner) => all.with(Self::of(inner)),
             Node::Macro { shows, .. } | Node::Environment { shows, .. } => all.with(*shows),
-            Node::Text(_) | Node::Tab | Node::Math { .. } => all,
+            Node::Text(_) | Node::Cells(_) | Node::Math { .. } => all,
         })
     }
 
@@ -118,7 +118,7 @@ impl Shows {
         nodes.iter().any(|node| match node {
             Node::Group(inner) => Self::any(inner, what),
             Node::Macro { shows, .. } | Node::Environment { shows, .. } => shows.has(what),
-            Node::Text(_) | Node::Tab | Node::Math { .. } => false,
+            Node::Text(_) | Node::Cells(_) | Node::Math { .. } => false,
         })
     }
 }

@@ -496,7 +496,7 @@ fn lift<'n>(nodes: &'n [Node], macros: &Macros, lifted: &mut Lifted<'n>) {
                     lifted.tokens.push(Token::Items(node));
                 }
             }
-            Node::Text(_) | Node::Tab | Node::Math { .. } => {}
+            Node::Text(_) | Node::Cells(_) | Node::Math { .. } => {}
         }
     }
 }
@@ -518,7 +518,7 @@ fn has_own_caption(nodes: &[Node]) -> bool {
             name, body, shows, ..
         } => is_transparent(name, *shows) && has_own_caption(body),
         Node::Group(inner) => has_own_caption(inner),
-        Node::Text(_) | Node::Tab | Node::Math { .. } => false,
+        Node::Text(_) | Node::Cells(_) | Node::Math { .. } => false,
     })
 }
 

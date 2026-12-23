@@ -390,7 +390,7 @@ fn items_in(nodes: &[Node], captioned: bool, counts: &mut (usize, usize), line: 
                     continue;
                 }
             }
-            Node::Text(_) | Node::Tab | Node::Math { .. } => continue,
+            Node::Text(_) | Node::Cells(_) | Node::Math { .. } => continue,
         };
         line.push(Slot::Item {
             kind,

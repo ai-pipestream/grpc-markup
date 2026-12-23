@@ -91,17 +91,15 @@ impl Walk<'_, '_> {
         let mut claimed: Option<usize> = None;
         for (index, node) in nodes.iter().enumerate() {
             match node {
-                Node::Text(text) => {
-                    let mut parts = text.split("\n\n");
-                    if let Some(first) = parts.next() {
-                        buffer.push(first);
-                    }
-                    for part in parts {
-                        self.end_paragraph(buffer, ctx)?;
-                        buffer.push(part);
+                Node::Text(text) => self.running_text(text, buffer, ctx)?,
+                Node::Cells(cells) => {
+                    for (at, text) in cells.split('&').enumerate() {
+                        if at > 0 {
+                            buffer.space();
+                        }
+                        self.running_text(text, buffer, ctx)?;
                     }
                 }
-                Node::Tab => buffer.space(),
                 Node::Group(inner) => {
                     if text_only(inner) {
                         flatten_into(inner, &self.macros, 0, buffer);
@@ -161,6 +159,24 @@ impl Walk<'_, '_> {
                     self.emit_flattened_notes()?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Text of a paragraph, or of several with blank lines between them.
+    fn running_text(
+        &mut self,
+        text: &str,
+        buffer: &mut Inline,
+        ctx: &Ctx,
+    ) -> Result<(), ParseError> {
+        let mut parts = text.split("\n\n");
+        if let Some(first) = parts.next() {
+            buffer.push(first);
+        }
+        for part in parts {
+            self.end_paragraph(buffer, ctx)?;
+            buffer.push(part);
         }
         Ok(())
     }

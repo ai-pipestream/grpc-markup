@@ -39,8 +39,9 @@ fn empty_custom_macros() -> &'static HashMap<String, CustomMacro> {
 pub(super) enum Node {
     /// A character run, comments stripped.
     Text(String),
-    /// An alignment tab, `&`: a cell boundary inside a table.
-    Tab,
+    /// A character run with alignment tabs, each `&` a cell boundary inside
+    /// a table. One node for the run keeps large tables small.
+    Cells(String),
     /// A `{...}` group.
     Group(Vec<Node>),
     /// A control sequence with parsed or raw-captured arguments.
@@ -236,6 +237,7 @@ impl<'t> Parser<'t> {
     pub(super) fn nodes(&mut self, terminator: Option<&str>) -> Vec<Node> {
         let mut nodes = Vec::new();
         let mut run = String::new();
+        let mut tabs = false;
         while self.at < self.text.len() {
             self.tick();
             if self.at >= self.text.len() {
@@ -249,7 +251,7 @@ impl<'t> Parser<'t> {
                     self.at = line_end;
                 }
                 '{' => {
-                    flush_run(&mut run, &mut nodes);
+                    flush_run(&mut run, &mut tabs, &mut nodes);
                     self.at += 1;
                     nodes.push(Node::Group(self.group()));
                 }
@@ -260,7 +262,7 @@ impl<'t> Parser<'t> {
                     self.at += 1;
                 }
                 '$' => {
-                    flush_run(&mut run, &mut nodes);
+                    flush_run(&mut run, &mut tabs, &mut nodes);
                     nodes.push(self.math());
                 }
                 '\\' => {
@@ -269,7 +271,7 @@ impl<'t> Parser<'t> {
                     {
                         break;
                     }
-                    flush_run(&mut run, &mut nodes);
+                    flush_run(&mut run, &mut tabs, &mut nodes);
                     if let Some(node) = self.control() {
                         nodes.push(node);
                     }
@@ -279,8 +281,9 @@ impl<'t> Parser<'t> {
                     self.at += 1;
                 }
                 '&' if !self.literal => {
-                    flush_run(&mut run, &mut nodes);
-                    nodes.push(Node::Tab);
+                    // Nothing else puts one in a run that is not literal.
+                    run.push('&');
+                    tabs = true;
                     self.at += 1;
                 }
                 '-' | '`' | '\'' if !self.literal => {
@@ -299,7 +302,7 @@ impl<'t> Parser<'t> {
                 }
             }
         }
-        flush_run(&mut run, &mut nodes);
+        flush_run(&mut run, &mut tabs, &mut nodes);
         nodes
     }
 
@@ -770,8 +773,13 @@ fn simple_macro(name: String, args: Vec<Vec<Node>>) -> Node {
 }
 
 /// Close a pending text run into the node list.
-fn flush_run(run: &mut String, nodes: &mut Vec<Node>) {
+fn flush_run(run: &mut String, tabs: &mut bool, nodes: &mut Vec<Node>) {
     if !run.is_empty() {
-        nodes.push(Node::Text(std::mem::take(run)));
+        let text = std::mem::take(run);
+        nodes.push(if std::mem::take(tabs) {
+            Node::Cells(text)
+        } else {
+            Node::Text(text)
+        });
     }
 }

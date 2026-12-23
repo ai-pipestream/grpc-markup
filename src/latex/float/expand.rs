@@ -61,7 +61,7 @@ fn write_out(nodes: Vec<Node>, macros: &Macros) -> Vec<Node> {
                 *shows = shows.without(Shows::CUSTOM);
             }
             Node::Group(inner) => *inner = write_out(std::mem::take(inner), macros),
-            Node::Text(_) | Node::Tab | Node::Math { .. } => {}
+            Node::Text(_) | Node::Cells(_) | Node::Math { .. } => {}
         }
         out.push(node);
     }

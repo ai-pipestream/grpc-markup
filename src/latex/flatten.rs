@@ -45,7 +45,14 @@ fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline)
     for node in nodes {
         match node {
             Node::Text(text) => out.push(text),
-            Node::Tab => out.space(),
+            Node::Cells(cells) => {
+                for (at, text) in cells.split('&').enumerate() {
+                    if at > 0 {
+                        out.space();
+                    }
+                    out.push(text);
+                }
+            }
             Node::Group(inner) => flatten_into(inner, macros, depth, out),
             Node::Math { text, .. } => {
                 let expanded = expand_math_raw(text, macros);
