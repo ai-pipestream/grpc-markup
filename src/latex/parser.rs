@@ -358,7 +358,12 @@ impl<'t> Parser<'t> {
         }
 
         let base = name.trim_end_matches('*');
-        if let Some(spec) = self.custom_macros.get(base).cloned() {
+        if let Some(spec) = self
+            .custom_macros
+            .get(base)
+            .filter(|spec| !spec.reads_as_built_in(base))
+            .cloned()
+        {
             let raw_args = self.take_custom_args(spec.num_args, spec.opt_default.as_deref());
             return Some(Node::Macro {
                 name: base.to_owned(),
@@ -403,7 +408,7 @@ impl<'t> Parser<'t> {
                 (opt, None, args)
             }
             Sig::Layout(count) => {
-                let opt = self.take_opt();
+                let opt = self.take_layout_opt();
                 let args = self.take_layout_nodes(count);
                 (opt, None, args)
             }
@@ -427,7 +432,7 @@ impl<'t> Parser<'t> {
                 (None, None, Vec::new())
             }
             Sig::RowColor => {
-                let opt = self.take_opt();
+                let opt = self.take_layout_opt();
                 let args = self.take_layout_nodes(1);
                 let _ = self.take_opt();
                 let _ = self.take_opt();
@@ -451,9 +456,20 @@ impl<'t> Parser<'t> {
         self.take_groups(count, Self::skip_ws)
     }
 
-    /// Brace groups that may each follow a comment or one line end.
+    /// Brace groups that may each follow comments and one line end.
     fn take_layout_nodes(&mut self, count: usize) -> Vec<Vec<Node>> {
-        self.take_groups(count, Self::skip_inline_arg_gap)
+        self.take_groups(count, Self::skip_layout_gap)
+    }
+
+    /// An optional `[..]` that may follow comments and one line end.
+    fn take_layout_opt(&mut self) -> Option<String> {
+        let saved = self.at;
+        self.skip_layout_gap();
+        let opt = self.take_opt();
+        if opt.is_none() {
+            self.at = saved;
+        }
+        opt
     }
 
     fn take_groups(&mut self, count: usize, skip_gap: fn(&mut Self)) -> Vec<Vec<Node>> {
@@ -872,6 +888,29 @@ impl<'t> Parser<'t> {
                 }
             }
             break;
+        }
+    }
+
+    /// [`Self::skip_inline_arg_gap`] over any number of comment lines: TeX
+    /// drops a comment together with its line end, so only a blank line
+    /// ends the call.
+    fn skip_layout_gap(&mut self) {
+        loop {
+            self.skip_inline_arg_gap();
+            let rest = &self.text[self.at..];
+            let Some(line) = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+            else {
+                return;
+            };
+            // The inner gap stops at a line end when a blank line follows
+            // or when it already took one, which only comments can precede.
+            let next = line.trim_start_matches([' ', '\t']);
+            if next.is_empty() || next.starts_with(['\n', '\r']) {
+                return;
+            }
+            self.at = self.text.len() - next.len();
         }
     }
 

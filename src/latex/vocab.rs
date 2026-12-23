@@ -64,13 +64,17 @@ pub(super) const CITATIONS: &[(&str, pb::ReferenceKind)] = &[
     ("Citealp", pb::ReferenceKind::Citation),
     ("Citeauthor", pb::ReferenceKind::Citation),
     ("Citeyear", pb::ReferenceKind::Citation),
+    ("Citeyearpar", pb::ReferenceKind::Citation),
     ("ref", pb::ReferenceKind::CrossRef),
+    ("Ref", pb::ReferenceKind::CrossRef),
     ("pageref", pb::ReferenceKind::CrossRef),
     ("autoref", pb::ReferenceKind::CrossRef),
     ("cref", pb::ReferenceKind::CrossRef),
     ("Cref", pb::ReferenceKind::CrossRef),
     ("vref", pb::ReferenceKind::CrossRef),
+    ("Vref", pb::ReferenceKind::CrossRef),
     ("nameref", pb::ReferenceKind::CrossRef),
+    ("Nameref", pb::ReferenceKind::CrossRef),
     ("eqref", pb::ReferenceKind::EquationRef),
 ];
 

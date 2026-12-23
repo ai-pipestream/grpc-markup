@@ -28,8 +28,9 @@
 //! - `itemize` / `enumerate` / `description` nest; every flushed run
 //!   inside an item is a `BLOCK_LABEL_LIST_ITEM`, `enumerated` for
 //!   `enumerate`, a `description` term prefixed `term: `. An `enumerate`
-//!   that starts at 1 keeps an empty marker; `start=N`, `resume` and
-//!   `\setcounter{enumi}{N}` write the printed number onto `marker`.
+//!   that starts at 1 keeps an empty marker; `start=N`, `resume`,
+//!   `resume=series` and `\setcounter{enumi}{N}` write the printed number
+//!   onto `marker`.
 //! - `tabular` and `tabular*` become table events: the preamble
 //!   (`{|l|c|p{5cm}|}`) is the table's column geometry, `&` splits cells,
 //!   `\\` ends rows, rule macros (`\hline`, `\toprule`, ...) and color
@@ -149,6 +150,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
         float_anchor: None,
         enumerate_depth: 0,
         enumerate_last: [0; 4],
+        enumerate_series: HashMap::new(),
     };
     if doc_body.is_some() {
         if let Some(text) = title {
