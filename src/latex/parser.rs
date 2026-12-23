@@ -33,7 +33,8 @@ fn empty_custom_macros() -> &'static HashMap<String, CustomMacro> {
     EMPTY_CUSTOM_MACROS.get_or_init(HashMap::new)
 }
 
-/// One parsed LaTeX node.
+/// One parsed LaTeX node. Options are boxed because most nodes have none and
+/// lists of nodes are moved as they grow, so their size is felt.
 #[derive(Debug, Clone)]
 pub(super) enum Node {
     /// A character run, comments stripped.
@@ -45,8 +46,8 @@ pub(super) enum Node {
     /// A control sequence with parsed or raw-captured arguments.
     Macro {
         name: String,
-        opt: Option<String>,
-        opt2: Option<String>,
+        opt: Option<Box<str>>,
+        opt2: Option<Box<str>>,
         args: Vec<Vec<Node>>,
         raw_args: Vec<String>,
         /// What the call and its arguments hold.
@@ -57,8 +58,8 @@ pub(super) enum Node {
     /// parsed nodes for all other environments.
     Environment {
         name: String,
-        opt: Option<String>,
-        arg: Option<String>,
+        opt: Option<Box<str>>,
+        arg: Option<Box<str>>,
         raw: String,
         body: Vec<Node>,
         /// What the environment and its body hold.
@@ -637,8 +638,8 @@ impl<'t> Parser<'t> {
         };
         Node::Macro {
             name: base.to_owned(),
-            opt,
-            opt2,
+            opt: opt.map(String::into_boxed_str),
+            opt2: opt2.map(String::into_boxed_str),
             shows: Shows::in_macro(base, &args),
             args,
             raw_args: Vec::new(),
@@ -709,8 +710,8 @@ impl<'t> Parser<'t> {
             return Some(Node::Environment {
                 shows: Shows::in_environment(&name, &[]),
                 name,
-                opt,
-                arg,
+                opt: opt.map(String::into_boxed_str),
+                arg: arg.map(String::into_boxed_str),
                 raw,
                 body: Vec::new(),
             });
@@ -733,8 +734,8 @@ impl<'t> Parser<'t> {
         Some(Node::Environment {
             shows: Shows::in_environment(&name, &body),
             name,
-            opt,
-            arg,
+            opt: opt.map(String::into_boxed_str),
+            arg: arg.map(String::into_boxed_str),
             raw: String::new(),
             body,
         })
