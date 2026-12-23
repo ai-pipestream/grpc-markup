@@ -177,6 +177,8 @@ pub struct Inline {
     chars: u32,
     /// A collapsed whitespace run waiting for the next visible character.
     pending_space: bool,
+    /// A picture stood here, waiting for the text that follows it.
+    parted: bool,
     /// Open marks, innermost last, each with the offset it started at once
     /// a character has landed inside it.
     open: Vec<(Mark, Option<u32>)>,
@@ -202,6 +204,12 @@ pub struct Inline {
 impl Inline {
     /// Append inline text, collapsing runs of whitespace to one space.
     pub fn push(&mut self, text: &str) {
+        if self.parted
+            && let Some(next) = text.chars().next()
+        {
+            self.parted = false;
+            self.pending_space |= next.is_alphanumeric();
+        }
         if self.open_links == 0 && !text.trim().is_empty() {
             self.outside = true;
         }
@@ -230,6 +238,7 @@ impl Inline {
     /// bookkeeping is the same, which is the point of it being here rather
     /// than a second flattener in the fold.
     pub fn push_verbatim(&mut self, text: &str) {
+        self.parted &= text.is_empty();
         if self.open_links == 0 && !text.trim().is_empty() {
             self.outside = true;
         }
@@ -251,6 +260,12 @@ impl Inline {
     /// Record a word break: a soft or hard line break, an element boundary.
     pub fn space(&mut self) {
         self.pending_space = !self.buf.is_empty();
+    }
+
+    /// Record that a picture stands between two words. It parts them, but not
+    /// a word from the punctuation that closes or opens at it.
+    pub fn part(&mut self) {
+        self.parted = self.buf.ends_with(|last: char| !"([{“‘«„¿¡".contains(last));
     }
 
     /// True when nothing visible has been pushed yet: whitespace and line
@@ -374,6 +389,7 @@ impl Inline {
     /// where two runs start together. The flattener is empty afterwards.
     pub fn take(&mut self) -> (String, Vec<pb::InlineSpan>) {
         self.pending_space = false;
+        self.parted = false;
         self.chars = 0;
         self.open.clear();
         self.resumed.clear();
@@ -431,6 +447,7 @@ impl Inline {
     /// whitespace alone means an empty paragraph.
     pub fn take_verbatim(&mut self) -> (String, Vec<pb::InlineSpan>) {
         self.pending_space = false;
+        self.parted = false;
         self.chars = 0;
         self.open.clear();
         self.resumed.clear();

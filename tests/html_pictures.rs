@@ -491,17 +491,27 @@ async fn a_picture_parts_the_words_on_its_two_sides() {
         "<object data=c.png type=image/png></object>",
         "<embed src=c.png>",
     ] {
-        let figure = format!(
-            "<figure><img src=a.png><figcaption><span>Photo</span>{picture}<span>Ann</span></figcaption></figure>"
-        );
-        for html in [
-            figure.clone(),
-            format!("<table><tr><td>{figure}</td></tr></table>"),
+        for (before, after, expected) in [
+            ("<span>Photo</span>", "<span>Ann</span>", "Photo Ann"),
+            ("Photo:", "Ann", "Photo: Ann"),
+            ("Photo: Ann", ", 2020", "Photo: Ann, 2020"),
+            ("Ann (", "<b>flag</b>", "Ann (flag"),
+            ("(Ann", ")", "(Ann)"),
+            ("Photo", " Ann", "Photo Ann"),
+            ("", "Ann", "Ann"),
         ] {
-            let events = parse_ok(&client, &html, with_document()).await;
-            let document = document(&events).expect("the fold was requested");
-            assert_eq!(picture_captions(document)[0], ["Photo Ann"], "{html}");
-            assert_eq!(document.pictures.len(), 2, "{html}");
+            let figure = format!(
+                "<figure><img src=a.png><figcaption>{before}{picture}{after}</figcaption></figure>"
+            );
+            for html in [
+                figure.clone(),
+                format!("<table><tr><td>{figure}</td></tr></table>"),
+            ] {
+                let events = parse_ok(&client, &html, with_document()).await;
+                let document = document(&events).expect("the fold was requested");
+                assert_eq!(picture_captions(document)[0], [expected], "{html}");
+                assert_eq!(document.pictures.len(), 2, "{html}");
+            }
         }
     }
 }
