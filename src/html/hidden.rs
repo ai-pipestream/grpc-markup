@@ -11,7 +11,7 @@
 
 use cssparser::{Delimiter, ParseError, Parser, Token};
 use html5ever::ns;
-use scraper::node::Node;
+use scraper::node::{Node, Text};
 use scraper::{ElementRef, Html};
 
 use super::{SKIPPED, own_pictures};
@@ -58,6 +58,9 @@ pub(super) fn drop_hidden(html: &mut Html) -> Hidden {
         return found;
     }
     let mut detach = Vec::new();
+    // Pictures and tables that keep their place: a space stands for each, or
+    // the words on both sides of it would become one.
+    let mut blank = Vec::new();
     // Per `visibility: hidden` region: whether anything in it was left out.
     let mut regions: Vec<bool> = Vec::new();
     let mut tables: Vec<HiddenTable> = Vec::new();
@@ -128,7 +131,11 @@ pub(super) fn drop_hidden(html: &mut Html) -> Hidden {
         }
         if let Some(region) = visit.region {
             regions[region] |= is_content;
-            if is_leaf || visit.node.value().is_text() {
+            if is_leaf {
+                blank.push(visit.node.id());
+                continue;
+            }
+            if visit.node.value().is_text() {
                 detach.push(visit.node.id());
                 continue;
             }
@@ -150,13 +157,17 @@ pub(super) fn drop_hidden(html: &mut Html) -> Hidden {
         .iter()
         .map(|left_out| u64::from(*left_out))
         .sum::<u64>();
-    detach.extend(
+    blank.extend(
         tables
             .iter()
             .filter(|table| !table.shows_content)
             .map(|table| table.id),
     );
-    for id in detach {
+    for id in &blank {
+        let mut node = html.tree.get_mut(*id).expect("a node of this tree");
+        node.insert_before(Node::Text(Text { text: " ".into() }));
+    }
+    for id in detach.into_iter().chain(blank) {
         html.tree.get_mut(id).expect("a node of this tree").detach();
     }
     found

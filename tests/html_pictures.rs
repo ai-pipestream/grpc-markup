@@ -439,6 +439,10 @@ async fn only_a_block_parts_the_words_of_a_caption() {
             "<table><tr><td>a<td>b</table><h3>c</h3><blockquote>d</blockquote>",
             "a b c d",
         ),
+        (
+            "Decorative<svg width=9 height=9><path d=M0 /></svg>ly<object data=v.swf>x</object>.",
+            "Decoratively.",
+        ),
     ] {
         let figure = format!("<figure><img src=a.png><figcaption>{caption}</figcaption></figure>");
         for html in [
@@ -474,6 +478,30 @@ async fn a_picture_a_dropped_object_falls_back_to_is_no_picture() {
                 .map(|image| image.uri.as_str())
                 .collect();
             assert_eq!(sources, ["a.png"], "{html}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_picture_parts_the_words_on_its_two_sides() {
+    let client = client().await;
+    for picture in [
+        "<img src=b.png>",
+        r#"<svg viewBox="0 0 24 24"><path d="M0 0h9"/></svg>"#,
+        "<object data=c.png type=image/png></object>",
+        "<embed src=c.png>",
+    ] {
+        let figure = format!(
+            "<figure><img src=a.png><figcaption><span>Photo</span>{picture}<span>Ann</span></figcaption></figure>"
+        );
+        for html in [
+            figure.clone(),
+            format!("<table><tr><td>{figure}</td></tr></table>"),
+        ] {
+            let events = parse_ok(&client, &html, with_document()).await;
+            let document = document(&events).expect("the fold was requested");
+            assert_eq!(picture_captions(document)[0], ["Photo Ann"], "{html}");
+            assert_eq!(document.pictures.len(), 2, "{html}");
         }
     }
 }

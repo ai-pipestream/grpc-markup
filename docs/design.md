@@ -161,7 +161,7 @@ the prose of a cell where it stands. A heading or a `pre` that stands in a cell 
 in a plain container there stays one block, and its pictures follow it: two
 halves of a title are not two titles. Inside anything else, such as a list
 item, a quotation or `details`, they are prose, and so is a `pre` without
-inline elements beside other prose.
+inline elements, wherever it stands in the cell.
 
 ### 4.3 AsciiDoc (line-oriented)
 

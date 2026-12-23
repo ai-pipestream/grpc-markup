@@ -545,6 +545,10 @@ fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
         return;
     }
     if text == Text::Caption && EMBEDDED.contains(&name.as_str()) {
+        // A picture parts the words on its two sides, as an `<img>` does.
+        if !own_pictures(element).is_empty() {
+            inline.space();
+        }
         return;
     }
     if name == "br" {

@@ -223,3 +223,19 @@ async fn the_images_of_a_drawing_are_hidden_one_by_one() {
     let events = parse_ok(&client, drawn, options(pb::MarkupFormat::Html)).await;
     assert_eq!(images(&events).len(), 1);
 }
+
+#[tokio::test]
+async fn an_invisible_picture_or_table_keeps_its_place_between_two_words() {
+    for (hidden, expected) in [
+        (r#"<img src=i.png style="visibility:hidden">"#, "Alpha Beta"),
+        (
+            r#"<table style="visibility:hidden"><tr><td>x</table>"#,
+            "Alpha Beta",
+        ),
+        (r#"<img src=i.png style="display:none">"#, "AlphaBeta"),
+    ] {
+        let html = format!("<div>Alpha{hidden}Beta</div>");
+        let (blocks, left_out) = read(&html, LEFT_OUT).await;
+        assert_eq!((blocks, left_out), (vec![expected.to_owned()], 1), "{html}");
+    }
+}
