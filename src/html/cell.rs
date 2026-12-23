@@ -556,13 +556,19 @@ fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
         return;
     }
     if text == Text::Caption && name == "picture" {
-        // The blanks between its sources are no part of the line. One that
-        // is never closed holds the rest of the caption.
+        // The blanks at its ends and around its sources lay out the source of
+        // the page. One that is never closed holds the rest of the caption.
+        let is_content = |node: Option<ego_tree::NodeRef<'_, Node>>| {
+            node.is_some_and(|node| {
+                ElementRef::wrap(node).is_none_or(|element| element.value().name() != "source")
+            })
+        };
         for node in element.children() {
             if let Some(child) = ElementRef::wrap(node) {
                 cell_run_element(&child, inline, text);
             } else if let Node::Text(run) = node.value()
-                && !run.trim().is_empty()
+                && (!run.trim().is_empty()
+                    || (is_content(node.prev_sibling()) && is_content(node.next_sibling())))
             {
                 inline.push(run);
             }

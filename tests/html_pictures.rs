@@ -512,6 +512,7 @@ async fn a_picture_parts_the_words_on_its_two_sides() {
             ),
             ("Der Film", "»Metropolis«", "Der Film »Metropolis«"),
             ("Hon säger", "”ja”", "Hon säger ”ja”"),
+            ("By", " <b>Ann</b> <i>Lee</i>, 2020", "By Ann Lee, 2020"),
             ("「", "東京", "「東京"),
             ("", "Ann", "Ann"),
         ] {
