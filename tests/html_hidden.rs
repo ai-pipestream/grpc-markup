@@ -111,7 +111,7 @@ async fn a_table_hidden_around_a_visible_cell_stays() {
 async fn every_kind_of_hidden_picture_is_counted() {
     for picture in [
         r#"<img hidden src="x.png">"#,
-        r#"<svg hidden width="100" height="100"><image href="x.png" width="100" height="100"/></svg>"#,
+        r#"<svg style="display:none" width="100" height="100"><image href="x.png" width="100" height="100"/></svg>"#,
         r#"<div hidden><svg width="99" height="99"><path d="M0 0L9 9"/></svg></div>"#,
         r#"<object style="display:none" type="image/png" data="x.png"></object>"#,
         r#"<embed style="visibility:hidden" type="image/png" src="x.png">"#,
@@ -142,7 +142,7 @@ async fn a_hidden_page_is_read_and_reported() {
 
 #[tokio::test]
 async fn a_hidden_head_keeps_the_title_and_the_metadata() {
-    let html = r#"<html><head style="display:none"><title>Name</title><meta name="author" content="Ada"></head><body>text</body></html>"#;
+    let html = r#"<html><head style="display:none"><title hidden>Name</title><meta hidden name="author" content="Ada"></head><body>text</body></html>"#;
     let client = client().await;
     let events = parse_ok(&client, html, options(pb::MarkupFormat::Html)).await;
     let info = info(&events);
@@ -164,6 +164,25 @@ async fn a_skipped_element_is_reported_as_skipped_when_it_is_hidden_too() {
         reports.push(warnings.clone());
     }
     assert_eq!(reports[0], reports[1]);
+    // In a hidden element too, which is a loss of its own when it holds text.
+    for (around, text, hidden) in [("hidden", "", 0), (r#"style="display:none""#, "note", 1)] {
+        let html = format!("<div {around}>{text}<button>press</button></div><p>text</p>");
+        assert_eq!(
+            read(&html, "HTML <button> text is not mapped and was left out").await,
+            (vec!["text".to_owned()], 1)
+        );
+        assert_eq!(read(&html, LEFT_OUT).await.1, hidden);
+    }
+}
+
+#[tokio::test]
+async fn the_hidden_attribute_does_not_hide_a_drawing() {
+    // The rule behind the attribute is one for HTML elements.
+    let html = r#"<svg hidden width="99" height="99"><image href="x.png"/></svg>"#;
+    let client = client().await;
+    let events = parse_ok(&client, html, options(pb::MarkupFormat::Html)).await;
+    assert_eq!(images(&events).len(), 1);
+    assert_eq!(status(&events).warnings, []);
 }
 
 #[tokio::test]

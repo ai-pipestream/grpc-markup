@@ -32,6 +32,7 @@ use scraper::ElementRef;
 use scraper::node::{Element, Node};
 
 use crate::parse::Image;
+use crate::spans::MAX_RESUMED_BYTES;
 
 /// The largest serialized inline `<svg>` carried as a `data:` URI, in bytes
 /// of markup before base64 expansion (which adds a third).
@@ -99,8 +100,12 @@ pub fn svg_pictures(svg: &ElementRef<'_>) -> Vec<Image> {
     if is_decorative_svg(svg) {
         return Vec::new();
     }
+    let mut labels = SharedLabels {
+        own: labels_of(svg).unwrap_or_default(),
+        copied: 0,
+    };
     let images: Vec<Image> = svg_elements(svg, "image")
-        .filter_map(|image| svg_image_picture(svg, &image))
+        .filter_map(|image| svg_image_picture(&image, &mut labels))
         .collect();
     if !images.is_empty() {
         return with_svg_anchor(svg, images);
@@ -134,10 +139,31 @@ fn pixel_length(value: &str) -> Option<f64> {
     number.parse::<f64>().ok().filter(|px| px.is_finite())
 }
 
+/// The `(alt, title)` of an `<svg>`, which the images in it that have none of
+/// their own take.
+struct SharedLabels {
+    own: (String, String),
+    /// The bytes its copies hold so far. A long label around many images
+    /// stops being copied at [`MAX_RESUMED_BYTES`].
+    copied: usize,
+}
+
+impl SharedLabels {
+    fn copy(&mut self) -> (String, String) {
+        let len = self.own.0.len() + self.own.1.len();
+        self.copied += len;
+        if self.copied <= MAX_RESUMED_BYTES || self.copied == len {
+            self.own.clone()
+        } else {
+            Default::default()
+        }
+    }
+}
+
 /// The picture one `<image>` inside an `<svg>` names, when it names one.
-fn svg_image_picture(svg: &ElementRef<'_>, image: &ElementRef<'_>) -> Option<Image> {
+fn svg_image_picture(image: &ElementRef<'_>, labels: &mut SharedLabels) -> Option<Image> {
     let src = href_of(image)?;
-    let (alt, title) = labels_of(image).unwrap_or_else(|| labels_of(svg).unwrap_or_default());
+    let (alt, title) = labels_of(image).unwrap_or_else(|| labels.copy());
     Some(Image {
         src,
         alt,

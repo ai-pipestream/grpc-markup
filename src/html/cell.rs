@@ -286,9 +286,10 @@ impl<'d> CellBlocks<'_, 'd> {
             }
         }
         self.flush();
-        for caption in std::mem::replace(&mut self.figcaptions, outer) {
+        for caption in std::mem::take(&mut self.figcaptions) {
             self.caption(&caption, FIGURE);
         }
+        self.figcaptions = outer;
     }
 
     /// One `figcaption` as a caption block.
@@ -508,7 +509,7 @@ fn cell_image_block(image: Image, source: &pb::CollectorSource) -> pb::CellBlock
 /// Walk an inline subtree into a cell block's flattener: the same marks
 /// the flat walk records, with `verbatim` keeping the author's spacing
 /// inside `pre`.
-fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, verbatim: bool) {
+pub(super) fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, verbatim: bool) {
     for node in element.children() {
         match node.value() {
             Node::Text(text) => {

@@ -10,6 +10,7 @@
 //! sheets are not read.
 
 use cssparser::{Delimiter, ParseError, Parser, Token};
+use html5ever::ns;
 use scraper::node::Node;
 use scraper::{ElementRef, Html};
 
@@ -241,10 +242,12 @@ impl Style {
         let (display, visibility) = declared(style);
         // `hidden="until-found"` is content a reader reaches by searching.
         // The attribute only sets a default an inline `display` replaces.
+        // Only HTML has it: a drawing in the page is drawn all the same.
         let hidden = || {
             element
                 .attr("hidden")
                 .is_some_and(|value| !value.trim().eq_ignore_ascii_case("until-found"))
+                && element.value().name.ns == ns!(html)
         };
         Self {
             removes_box: match display {

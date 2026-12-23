@@ -80,6 +80,7 @@ mod cell;
 mod hidden;
 mod table;
 
+use cell::cell_runs;
 use hidden::drop_hidden;
 use table::{column_specs, table_rows};
 
@@ -166,6 +167,9 @@ pub const MAX_ELEMENT_DEPTH: usize = 256;
 /// rather than rejects, and every repair it reports becomes a warning.
 pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut html = parse_document(text, emitter.cancel())?;
+    // Before the hidden ones go: what is skipped anyway is reported as
+    // skipped, hidden or not.
+    report_skipped_content(&html, emitter);
     let hidden = drop_hidden(&mut html);
     emitter.warn_n(
         pb::WarningCode::UnmappedConstruct,
@@ -183,8 +187,6 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
         &format!("elements nested deeper than {MAX_ELEMENT_DEPTH} levels flattened to their text"),
         flattened,
     );
-
-    report_skipped_content(&html, emitter);
 
     // The tree builder's own error list is the only source of
     // MALFORMED_STRUCTURE: these are repairs html5ever actually made. Two
@@ -946,18 +948,24 @@ impl<'d> Walk<'_, '_, 'd> {
             }
         }
         self.flush()?;
-        let unclaimed = std::mem::replace(&mut self.figcaptions, outer);
-        unclaimed
-            .iter()
-            .try_for_each(|caption| self.caption(caption, FIGURE))
+        // No caption waits while these are written: a picture in one of them
+        // is not what the figure around this one captions.
+        let unclaimed = std::mem::take(&mut self.figcaptions);
+        for caption in &unclaimed {
+            self.caption(caption, FIGURE)?;
+        }
+        self.figcaptions = outer;
+        Ok(())
     }
 
-    /// One `figcaption` as a caption block.
+    /// One `figcaption` as a caption block, all its text in it, by the rule
+    /// a cell has. The pictures in it follow it, because a caption belongs to
+    /// the picture right before it.
     fn caption(&mut self, element: &ElementRef<'d>, role: &str) -> Result<(), ParseError> {
-        let (text, spans, hyperlink) = self.flatten(element)?;
-        if text.is_empty() {
-            return Ok(());
-        }
+        let mut inline = Inline::default();
+        cell_runs(element, &mut inline, false);
+        let hyperlink = inline.hyperlink();
+        let (text, spans) = inline.take();
         // A caption that is one link carries it as the block's own; a
         // caption that merely holds links names the first of them as the
         // picture's target. The anchor text stays inline either way.
@@ -970,7 +978,31 @@ impl<'d> Walk<'_, '_, 'd> {
             spans,
             anchor_id: anchor_of(element),
             ..Block::default()
-        })
+        })?;
+        self.pictures_in(element)
+    }
+
+    /// The pictures inside a caption, each with its alternative text.
+    fn pictures_in(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+        for child in element.child_elements() {
+            let name = child.value().name();
+            if SKIPPED.contains(&name) {
+                continue;
+            }
+            let href = link_mark(&child).filter(|_| name == "a");
+            if href.is_some() && lone_image(&child).is_some() {
+                self.inline(&child, name)?;
+            } else if name == "img" {
+                self.image(&child)?;
+            } else {
+                let pictures = own_pictures(&child);
+                if pictures.is_empty() && name != "svg" {
+                    self.pictures_in(&child)?;
+                }
+                self.pictures(pictures)?;
+            }
+        }
+        Ok(())
     }
 
     /// Send one picture and the caption that belongs to it: the waiting

@@ -47,9 +47,29 @@ async fn a_header_cell_among_data_cells_heads_its_row_in_html() {
 
 #[tokio::test]
 async fn a_header_cell_among_data_cells_heads_its_row_in_asciidoc() {
-    let source = "= T\n\n[%header]\n|===\n|Year |Sum\n\nh|2025\n|7\n|===\n";
+    let source = "= T\n\n[%header]\n|===\n|Year |Sum\n\nh|2025 |7\n|===\n";
     let data = table(pb::MarkupFormat::Asciidoc, source).await;
     assert_eq!(headers(&data), EXPECTED);
+    assert_eq!((data.num_rows, data.num_cols), (2, 2));
+}
+
+#[tokio::test]
+async fn a_second_row_of_header_cells_heads_its_columns_too() {
+    let source = "|===\n|Region 2+|Sales\n\nh|Name h|Q1 h|Q2\n\nh|North |1 |2\n|===\n";
+    let data = table(pb::MarkupFormat::Asciidoc, source).await;
+    assert_eq!(
+        headers(&data),
+        [
+            ("Region", true, false),
+            ("Sales", true, false),
+            ("Name", true, false),
+            ("Q1", true, false),
+            ("Q2", true, false),
+            ("North", false, true),
+            ("1", false, false),
+            ("2", false, false),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -179,14 +179,14 @@ async fn a_picture_in_a_cell_splits_the_prose_around_it() {
     );
     assert_eq!(
         cell_blocks(
-            r#"<table><tr><td><h3>head <img src="x.png"></h3><pre>a<b>b</b><img src="y.png"></pre>
+            r#"<table><tr><td><h3>head <img src="x.png">line</h3><pre>a<b>b</b><img src="y.png">c</pre>
                <ul><p>loose <img src="z.png"></p></ul></td></tr></table>"#
         )
         .await,
         [
-            "section_header head",
+            "section_header head line",
             "image x.png",
-            "code ab",
+            "code ab c",
             "image y.png",
             "paragraph loose",
             "image z.png",
@@ -313,4 +313,61 @@ async fn the_caption_of_a_figure_without_a_picture_stays_off_the_pictures_around
             assert_eq!(picture_captions(document), expected, "{html}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_picture_in_a_figcaption_leaves_the_caption_to_the_picture_of_the_figure() {
+    let zoom = |src: &str, text: &str| {
+        format!(
+            r#"<figure><img src="{src}" alt="{src}"><figcaption><img src="zoom.png" alt="Zoom"> {text}</figcaption></figure>"#
+        )
+    };
+    let credit = r#"<figure><img src="a.png"><figcaption>Photo <a href="/cc"><img src="cc.png" alt="CC BY"></a> by Ann</figcaption></figure>"#;
+    let blocks = r#"<figure><img src="a.png" alt="ALT"><figcaption><p>Title</p> <ul><li>Credit: X</li></ul></figcaption></figure>"#;
+    let inner = r#"<figure><figure><figcaption><img src="logo.png" alt="logo"> Inner</figcaption></figure><img src="main.png" alt="m"><figcaption>Outer</figcaption></figure>"#;
+    let last = r#"<img src="last.png" alt="last">"#;
+    let client = client().await;
+    for (body, expected) in [
+        (
+            format!("{}{}{last}", zoom("1", "First"), zoom("2", "Second")),
+            vec!["First", "Zoom", "Second", "Zoom", "last"],
+        ),
+        (
+            format!("{credit}{last}"),
+            vec!["Photo by Ann", "CC BY", "last"],
+        ),
+        (format!("{blocks}{last}"), vec!["Title Credit: X", "last"]),
+        (format!("{inner}{last}"), vec!["logo", "Outer", "last"]),
+    ] {
+        for html in [
+            body.clone(),
+            format!("<table><tr><td>{body}</td></tr></table>"),
+        ] {
+            let events = parse_ok(&client, &html, with_document()).await;
+            let document = document(&events).expect("the fold was requested");
+            assert_eq!(integrity_errors(document), Vec::<String>::new());
+            let expected: Vec<Vec<&str>> = expected.iter().map(|text| vec![*text]).collect();
+            assert_eq!(picture_captions(document), expected, "{html}");
+        }
+    }
+    let events = parse_ok(&client, credit, with_document()).await;
+    assert_eq!(images(&events)[1].hyperlink.as_deref(), Some("/cc"));
+}
+
+#[tokio::test]
+async fn the_label_of_a_drawing_is_not_copied_without_end() {
+    let label = "l".repeat(30_000);
+    let own = r#"<image href="own.png" aria-label="own"/>"#;
+    let html = format!(
+        r#"<svg width="99" height="99" aria-label="{label}">{}{own}</svg>"#,
+        r#"<image href="a.png"/>"#.repeat(1000)
+    );
+    let client = client().await;
+    let events = parse_ok(&client, &html, options(pb::MarkupFormat::Html)).await;
+    let images = images(&events);
+    assert_eq!(images.len(), 1001);
+    assert_eq!(images[0].alt, label);
+    assert_eq!(images[1000].alt, "own");
+    let copied: usize = images.iter().map(|image| image.alt.len()).sum();
+    assert!(copied < 100_000, "{copied} bytes of labels");
 }

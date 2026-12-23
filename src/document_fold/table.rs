@@ -136,6 +136,7 @@ impl DocumentFold {
         // run can name its own position before the table has an arena
         // index.
         let row_index = open_row(&mut table.rows, row.row_index);
+        let header_row = heads_columns(row);
         let flat_base = table.cell_count;
         let mut cells = Vec::with_capacity(row.cells.len());
         for (position, cell) in row.cells.iter().enumerate() {
@@ -149,7 +150,7 @@ impl DocumentFold {
                         .push((flat_base + position, span, key.clone()));
                 }
             }
-            let mut doc_cell = source_cell(cell, row_index, row.is_header);
+            let mut doc_cell = source_cell(cell, row_index, header_row);
             if let Some(group) = rich[position] {
                 table.cell_groups.push(group);
                 doc_cell.r#ref = Some(reference(&format!("#/groups/{group}")));
@@ -355,6 +356,7 @@ impl DocumentFold {
             // row's place among the rows kept, and the cell's place in the
             // flat list, which densification keeps in source order.
             let row_index = open_row(&mut rows, row.row_index);
+            let header_row = heads_columns(row);
             let mut row_cells = Vec::with_capacity(row.cells.len());
             for (position, cell) in row.cells.iter().enumerate() {
                 // The same run bookkeeping the streamed table does, except
@@ -377,7 +379,7 @@ impl DocumentFold {
                         ));
                     }
                 }
-                let mut doc_cell = source_cell(cell, row_index, row.is_header);
+                let mut doc_cell = source_cell(cell, row_index, header_row);
                 if !cell.blocks.is_empty() {
                     let group = self.rich_cell_group(&cell.blocks);
                     let group_ref = format!("#/groups/{group}");
@@ -397,6 +399,12 @@ impl DocumentFold {
     }
 }
 
+/// True for a row flagged as a header, and for one that holds nothing but
+/// header cells, which not every format flags.
+fn heads_columns(row: &pb::TableRow) -> bool {
+    row.is_header || row.cells.iter().all(|cell| cell.is_header)
+}
+
 /// A wire cell as the Document cell the source asked for: its row is the
 /// row's place among the rows kept, its column the one the wire placed it
 /// at, its spans as declared. [`dense_table_data`] settles the ask against
@@ -414,8 +422,7 @@ fn source_cell(cell: &pb::TableCell, row: usize, header_row: bool) -> doc::Table
         start_col_offset_idx: start_col,
         end_col_offset_idx: start_col.saturating_add(col_span),
         text: cell.text.clone(),
-        // A header row heads its columns; a header cell among data cells
-        // heads its row.
+        // A header cell among data cells heads its row, any other its column.
         column_header: header_row,
         row_header: cell.is_header && !header_row,
         spans: doc_spans(&cell.spans),
