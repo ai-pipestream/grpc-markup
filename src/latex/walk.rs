@@ -804,7 +804,7 @@ fn code_environment_language(base: &str, opt: Option<&str>, arg: Option<&str>) -
 }
 
 /// Split `s` on commas outside `{...}` and `[...]`.
-fn split_top_level_commas(s: &str) -> Vec<&str> {
+pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;

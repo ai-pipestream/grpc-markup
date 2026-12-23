@@ -464,3 +464,23 @@ async fn the_length_behind_an_extra_line_is_no_cell_text() {
     let events = body(r"\begin{tabular}{l}a \\ \addlinespace[2pt] b \\ \end{tabular}").await;
     assert_eq!(rows(&events), [["a"], ["b"]]);
 }
+
+#[tokio::test]
+async fn a_spanning_cell_written_over_lines_shows_only_its_text() {
+    let events = body(
+        r"\begin{tabular}{ll}
+\multicolumn{2}{c}%
+  {Top} \\
+\multicolumn{2}
+  {|c|}
+  {Next} \\
+\multirow{2}{*}%
+  {Side} & a \\ & b
+\end{tabular}",
+    )
+    .await;
+    assert_eq!(
+        rows(&events),
+        [vec!["Top"], vec!["Next"], vec!["Side", "a"], vec!["b"]]
+    );
+}

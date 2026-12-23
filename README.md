@@ -287,6 +287,7 @@ tests/markdown.rs                 golden mappings for the Markdown fold
 tests/html.rs                     golden mappings for the HTML fold
 tests/asciidoc.rs                 golden mappings for the AsciiDoc fold
 tests/latex.rs                    golden mappings for the LaTeX fold
+tests/latex_code.rs               code in LaTeX is as written
 tests/latex_content.rs            what LaTeX prints is kept, what it does not is not
 tests/latex_floats.rs             captions and labels of LaTeX figures and tables
 tests/latex_macros.rs             redefined macros, labels and counters in LaTeX

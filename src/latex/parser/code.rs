@@ -6,14 +6,17 @@
 use super::{Node, Parser, simple_macro};
 use crate::latex::macros::{
     code_end, scan_balanced_brace, scan_balanced_bracket, skip_ws_and_comments,
+    strip_latex_comments,
 };
 use crate::latex::shows::Shows;
 use crate::latex::vocab::VERBATIM_ENVS;
+use crate::latex::walk::split_top_level_commas;
 
 /// Code environments in which commands still work, so that only the
 /// characters are read as written.
 const WITH_COMMANDS: &[&str] = &[
     "alltt",
+    "sphinxalltt",
     "code",
     "semiverbatim",
     "Highlighting",
@@ -95,18 +98,33 @@ impl Parser<'_> {
         self.declared_code.insert(environment, code);
     }
 
-    /// True when a bracket at the start of the code environment `base` is its
-    /// text, as in the output of R: one on the next line, or any where the
-    /// environment has no options.
+    /// True when a bracket behind `\begin{base}` is the start of the code, as
+    /// in the output of R, and not of options: any where the environment has
+    /// none, otherwise one on the next line. `lstlisting` looks for its
+    /// options there too.
     pub(super) fn starts_with_code(&mut self, base: &str) -> bool {
         match base {
             "verbatim" | "spverbatim" | "alltt" => true,
             "lstlisting" => false,
             _ => {
-                let rest = self.text[self.at..].trim_start_matches([' ', '\t']);
+                let mut rest = self.text[self.at..].trim_start_matches([' ', '\t']);
+                // A comment takes its line end with it.
+                while rest.starts_with('%') {
+                    let next = rest.find('\n').map_or("", |end| &rest[end + 1..]);
+                    rest = next.trim_start_matches([' ', '\t']);
+                }
                 !rest.starts_with('[') && self.code_environment(base, None).is_some()
             }
         }
+    }
+
+    /// The first `count` arguments of a `\multicolumn`, its columns among
+    /// them, where the sign of a `\MakeShortVerb` is a rule as well.
+    pub(super) fn arguments_without_code(&mut self, count: usize) -> Vec<Vec<Node>> {
+        let sign = self.short_verb.take();
+        let args = self.take_layout_nodes(count);
+        self.short_verb = sign;
+        args
     }
 
     /// The argument of `\path|..|` and its like, or of
@@ -141,7 +159,7 @@ impl Parser<'_> {
     pub(super) fn preamble_without_code(&mut self) -> Option<Node> {
         let sign = self.short_verb.take()?;
         let saved = self.at;
-        self.skip_ws();
+        self.skip_layout_gap();
         let preamble = if self.text[self.at..].starts_with('{') {
             self.at += 1;
             Some(Node::Group(self.group()))
@@ -219,7 +237,9 @@ fn states_commands(text: &str) -> bool {
 
 /// True for a list of options with [`COMMANDS_ON`] among its keys.
 fn turns_commands_on(options: &str) -> bool {
-    options
-        .split(',')
-        .any(|option| option.trim_start().starts_with(COMMANDS_ON))
+    // Most have none, and need no copy.
+    options.contains(COMMANDS_ON)
+        && split_top_level_commas(&strip_latex_comments(options))
+            .iter()
+            .any(|option| option.trim_start().starts_with(COMMANDS_ON))
 }

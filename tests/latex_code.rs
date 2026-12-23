@@ -115,7 +115,8 @@ async fn code_with_commands_in_it_keeps_its_signs() {
     let client = client().await;
     let source = r"\newcommand{\OperatorTok}[1]{\textcolor[rgb]{0.40,0.40,0.40}{#1}}
 \DefineVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\}}
-\DefineVerbatimEnvironment{Marked}{Verbatim}{fontsize=\small,commandchars=\\\{\}}
+\DefineVerbatimEnvironment{Marked}{Verbatim}{fontsize=\small,% signs
+  commandchars=\\\{\}}
 \begin{document}
 \begin{Highlighting}[]
 make \OperatorTok{\&\&} run --all
@@ -124,10 +125,15 @@ make \OperatorTok{\&\&} run --all
 \begin{Marked}
 \OperatorTok{a} --b
 \end{Marked}
+
+\begin{Verbatim}[%
+  commandchars=\\\{\}]
+\OperatorTok{c} --d
+\end{Verbatim}
 \end{document}
 ";
     let events = parse_ok(&client, source, options(pb::MarkupFormat::Latex)).await;
-    assert_eq!(paragraphs(&events), ["make && run --all", "a --b"]);
+    assert_eq!(paragraphs(&events), ["make && run --all", "a --b", "c --d"]);
 }
 
 #[tokio::test]
@@ -177,12 +183,16 @@ d--;
 
 A\footnote{Run \begin{Verbatim}
 cd build && make
-\end{Verbatim} first.}",
+\end{Verbatim} first. \begin{Verbatim}
+b
+\end{Verbatim}then}
+
+\texttt{\begin{tabular}{ll}e--f & \url{g&h}\end{tabular}}",
     )
     .await;
-    assert_eq!(rows(&events), [["a && b --c", "d--;"]]);
+    assert_eq!(rows(&events), [["a && b --c", "d--;"], ["e--f", "g&h"]]);
     let notes = blocks_labelled(&events, pb::BlockLabel::Footnote);
-    assert_eq!(notes[0].text, "Run cd build && make first.");
+    assert_eq!(notes[0].text, "Run cd build && make first. b then");
 }
 
 #[tokio::test]
@@ -213,16 +223,30 @@ async fn a_code_sign_is_a_rule_in_a_preamble() {
     let events = body(
         r"\MakeShortVerb{\|}\begin{tabular}{l|l} a & |b--| \\ \end{tabular}
 \begin{tabular}{|l|c|}c & d\end{tabular}
+\begin{tabular}
+  {l|l} e & |f--| \\ \end{tabular}
+\begin{tabular}[t]% columns
+  {l|l} g & |h--| \\ \end{tabular}
+\begin{tabular}{l|l}\multicolumn{1}{c|}{|i--| j} & \multicolumn{1}{|c}{k}\end{tabular}
 
 After.",
     )
     .await;
-    assert_eq!(rows(&events), [["a", "b--"], ["c", "d"]]);
+    assert_eq!(
+        rows(&events),
+        [
+            ["a", "b--"],
+            ["c", "d"],
+            ["e", "f--"],
+            ["g", "h--"],
+            ["i-- j", "k"]
+        ]
+    );
     let columns: Vec<usize> = table_starts(&events)
         .iter()
         .map(|start| start.columns.len())
         .collect();
-    assert_eq!(columns, [2, 2]);
+    assert_eq!(columns, [2, 2, 2, 2, 2]);
     assert_eq!(paragraphs(&events), ["After."]);
 }
 
@@ -241,6 +265,33 @@ async fn code_output_that_starts_with_a_bracket_keeps_it() {
 #[tokio::test]
 async fn an_option_that_only_speaks_of_commands_turns_none_on() {
     let events =
-        body("\\begin{lstlisting}[caption={commandchars demo}]\na \\b{c}\n\\end{lstlisting}").await;
+        body("\\begin{lstlisting}[caption={a, commandchars demo}]\na \\b{c}\n\\end{lstlisting}")
+            .await;
     assert_eq!(code(&events), [("a \\b{c}".to_owned(), String::new())]);
+}
+
+#[tokio::test]
+async fn code_environments_of_other_packages_are_code() {
+    for start in [
+        "{boxedverbatim}",
+        "{verbatimtab}[4]",
+        "{tcblisting}{listing only, boxrule=1pt}",
+    ] {
+        let name = &start[..=start.find('}').unwrap()];
+        let events = body(&format!("\\begin{start}\na && \\b --c\n\\end{name}")).await;
+        assert_eq!(
+            code(&events),
+            [("a && \\b --c".to_owned(), String::new())],
+            "{start}"
+        );
+    }
+    let events = body("\\begin{sphinxalltt}\na && \\textbf{b} --c\n\\end{sphinxalltt}").await;
+    assert_eq!(paragraphs(&events), ["a && b --c"]);
+}
+
+#[tokio::test]
+async fn options_behind_a_comment_are_no_code() {
+    let events =
+        body("\\begin{Verbatim}% small\n  [fontsize=\\small]\na --b\n\\end{Verbatim}").await;
+    assert_eq!(code(&events), [("a --b".to_owned(), String::new())]);
 }

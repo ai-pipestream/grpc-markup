@@ -185,6 +185,8 @@ pub(super) struct Parser<'t> {
     /// Set while the argument of a macro is a name or typewriter text, in
     /// which `--`, quotes and `&` are the characters themselves.
     pub(super) literal: bool,
+    /// Set in a table: `&` ends a cell even where signs are as written.
+    cells: bool,
     /// The conditionals `\newif` declares, collected when first asked for.
     declared_ifs: Option<HashSet<&'t str>>,
     /// The code environments the document has declared so far.
@@ -220,6 +222,7 @@ impl<'t> Parser<'t> {
             depth: 0,
             tabbing: 0,
             literal: false,
+            cells: false,
             declared_ifs: None,
             declared_code: HashMap::new(),
             short_verb: None,
@@ -304,8 +307,8 @@ impl<'t> Parser<'t> {
                     run.push(' ');
                     self.at += 1;
                 }
-                '&' if !self.literal => {
-                    // Nothing else puts one in a run that is not literal.
+                '&' if !self.literal || self.cells => {
+                    // Nothing else puts one in a run of a table.
                     run.push('&');
                     tabs = true;
                     self.at += 1;
@@ -554,10 +557,12 @@ impl<'t> Parser<'t> {
     }
 
     fn parse_builtin_macro(&mut self, base: &str) -> Node {
-        let outer = self.literal;
-        self.literal |= takes_a_name(base) || base == "texttt" || LITERAL_ARGS.contains(&base);
+        let outer = (self.literal, self.cells);
+        if takes_a_name(base) || base == "texttt" || LITERAL_ARGS.contains(&base) {
+            (self.literal, self.cells) = (true, false);
+        }
         let node = self.read_builtin_macro(base);
-        self.literal = outer;
+        (self.literal, self.cells) = outer;
         node
     }
 
@@ -614,6 +619,12 @@ impl<'t> Parser<'t> {
                     None
                 };
                 (second.or(first), None, self.take_layout_nodes(count))
+            }
+            Sig::Fixed(count) if base == "multicolumn" => {
+                let opt = self.take_opt();
+                let mut args = self.arguments_without_code(count - 1);
+                args.extend(self.take_layout_nodes(1));
+                (opt, None, args)
             }
             Sig::OptOnly => (self.take_opt(), None, Vec::new()),
             Sig::Fixed(count) => {
@@ -727,6 +738,10 @@ impl<'t> Parser<'t> {
                 let opt = self.take_opt();
                 let arg = self.take_braced_raw();
                 (opt, arg)
+            } else if base == "tcblisting" {
+                // `{options}`
+                let _ = self.take_braced_raw();
+                (None, None)
             } else if MATH_ENVS.contains(&base) || self.starts_with_code(base) {
                 // A bracket that opens a formula or code is part of it.
                 (None, None)
@@ -778,9 +793,10 @@ impl<'t> Parser<'t> {
         self.depth += 1;
         let tabbing = usize::from(base == "tabbing");
         self.tabbing += tabbing;
-        let outer = self.literal;
+        let outer = (self.literal, self.cells);
         let with_commands = matches!(code, Some(Code::WithCommands));
         self.literal |= with_commands;
+        self.cells = !with_commands && (self.cells || TABULAR_ENVS.contains(&base));
         let preamble = TABULAR_ENVS
             .contains(&base)
             .then(|| self.preamble_without_code())
@@ -789,7 +805,7 @@ impl<'t> Parser<'t> {
         if let Some(preamble) = preamble {
             body.insert(0, preamble);
         }
-        self.literal = outer;
+        (self.literal, self.cells) = outer;
         // The walk knows all of these by one name.
         let name = if with_commands {
             CODE_WITH_COMMANDS.to_owned()

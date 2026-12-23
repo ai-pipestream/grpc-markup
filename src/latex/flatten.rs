@@ -61,12 +61,21 @@ fn flatten_list(nodes: &[Node], macros: &Macros, depth: usize, out: &mut Inline)
                 if TABULAR_ENVS.contains(&base) {
                     flatten_table(tabular_cells(body), macros, depth, out);
                 } else if VERBATIM_ENVS.contains(&base) {
-                    // Code in a cell or a note is a run of its text.
+                    // Code in a cell or a note is a run of its text, on lines
+                    // of its own.
+                    out.space();
                     out.push_marked(raw.trim(), Mark::style(pb::SpanStyle::Code));
+                    out.space();
                 } else {
                     let is_code = base == CODE_WITH_COMMANDS;
                     let outer = macros.literal.replace(macros.literal.get() || is_code);
+                    if is_code {
+                        out.space();
+                    }
                     flatten_into(body, macros, depth, out);
+                    if is_code {
+                        out.space();
+                    }
                     macros.literal.set(outer);
                 }
             }
