@@ -825,3 +825,32 @@ async fn a_captionof_part_or_of_nothing_shown_names_what_it_states() {
     assert_eq!(pictures_of(&bare), ["a  "]);
     assert_eq!(roles(&bare), [("listing".to_owned(), "Code".to_owned())]);
 }
+
+#[tokio::test]
+async fn a_picture_that_makes_no_block_is_not_one_of_the_float() {
+    let notes = body(
+        r"\begin{figure}\footnote{\includegraphics{foot}}\includegraphics{a}\caption{A}
+\includegraphics{b}\caption{B}\end{figure}
+\begin{figure}\marginpar{\includegraphics{side}}\includegraphics{c}\caption{C}
+\includegraphics{d}\caption{D}\end{figure}
+\begin{figure}\includegraphics{}\includegraphics{e}\caption{E}
+\includegraphics{f}\caption{F}\end{figure}",
+    )
+    .await;
+    assert_eq!(
+        pictures_of(&notes),
+        ["a A ", "b B ", "c C ", "d D ", "e E ", "f F "]
+    );
+    let icons = body(
+        r"\begin{figure}\begin{subfigure}{3cm}\includegraphics{a}
+\caption{Sub \includegraphics{icon}}\end{subfigure}
+\includegraphics{b}\caption{B}\includegraphics{c}\caption{C}\end{figure}
+\begin{figure}\subcaptionbox{Box \includegraphics{icon}}{\includegraphics{d}}
+\includegraphics{e}\caption{E}\includegraphics{f}\caption{F}\end{figure}",
+    )
+    .await;
+    assert_eq!(
+        pictures_of(&icons),
+        ["a Sub icon ", "b B ", "c C ", "d Box icon ", "e E ", "f F "]
+    );
+}

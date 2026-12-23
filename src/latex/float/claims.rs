@@ -358,8 +358,9 @@ fn items_in(nodes: &[Node], captioned: bool, counts: &mut (usize, usize), line: 
             }
             Node::Macro { name, .. } if is_picture(name) => (FloatKind::Figure, &mut counts.0),
             Node::Macro { args, .. } => {
-                for arg in args {
-                    items_in(arg, captioned, counts, line);
+                // Only the content, the last one, makes blocks.
+                if let Some(content) = args.last() {
+                    items_in(content, captioned, counts, line);
                 }
                 continue;
             }
