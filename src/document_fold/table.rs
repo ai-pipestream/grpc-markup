@@ -261,7 +261,8 @@ impl DocumentFold {
             let item_ref = self.cell_block(block, &self_ref);
             let is_caption = matches!(
                 block.kind.as_ref(),
-                Some(pb::cell_block::Kind::Text(text)) if text.label == pb::BlockLabel::Caption as i32
+                Some(pb::cell_block::Kind::Text(text))
+                    if text.label == pb::BlockLabel::Caption as i32 && text.role.is_empty()
             );
             // A caption belongs to the picture right before it.
             if is_caption

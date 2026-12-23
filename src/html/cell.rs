@@ -8,12 +8,12 @@ use scraper::node::Node;
 
 use super::table::cell_table;
 use super::{
-    CONTAINERS, SKIPPED, alt_caption, anchor_of, child_element, figcaptions, first_href,
-    inline_mark, language_class, link_mark, own_pictures,
+    CONTAINERS, FIGURE, SKIPPED, alt_caption, anchor_of, child_element, figcaptions, first_href,
+    inline_mark, is_caption, language_class, link_mark, own_pictures,
 };
 use crate::parse::Image;
 use crate::proto::v1 as pb;
-use crate::spans::{Inline, Mark};
+use crate::spans::{Inline, MAX_RESUMED_BYTES, Mark};
 
 /// One table cell's text and the runs inside it.
 ///
@@ -128,8 +128,32 @@ struct CellBlocks<'s, 'd> {
     /// The captions of the figure being walked, until its first image takes
     /// them.
     figcaptions: Vec<ElementRef<'d>>,
-    /// The destination of the link around the walk.
-    href: Option<&'d str>,
+    /// The link around the walk.
+    href: Option<Href<'d>>,
+}
+
+/// A link that pictures inside it carry too.
+struct Href<'d> {
+    destination: &'d str,
+    /// The bytes its copies hold so far. A long destination around many
+    /// pictures stops being copied at [`MAX_RESUMED_BYTES`].
+    copied: usize,
+}
+
+impl<'d> Href<'d> {
+    fn of(link: &ElementRef<'d>) -> Option<Self> {
+        let destination = link.attr("href")?.trim();
+        Some(Self {
+            destination,
+            copied: 0,
+        })
+    }
+
+    fn copy(&mut self) -> Option<String> {
+        self.copied += self.destination.len();
+        (self.copied <= MAX_RESUMED_BYTES || self.copied == self.destination.len())
+            .then(|| self.destination.to_owned())
+    }
 }
 
 impl<'d> CellBlocks<'_, 'd> {
@@ -220,10 +244,7 @@ impl<'d> CellBlocks<'_, 'd> {
         }
         let link = (name == "a").then(|| link_mark(element)).flatten();
         let is_link = link.is_some();
-        let outer = self.href;
-        if is_link {
-            self.href = element.attr("href").map(str::trim);
-        }
+        let outer = is_link.then(|| std::mem::replace(&mut self.href, Href::of(element)));
         let mark = link.or_else(|| inline_mark(element, name));
         let is_run = mark.is_some();
         match mark {
@@ -245,7 +266,9 @@ impl<'d> CellBlocks<'_, 'd> {
         } else {
             self.inline.space();
         }
-        self.href = outer;
+        if let Some(outer) = outer {
+            self.href = outer;
+        }
     }
 
     /// A `figure`, by the rule it has outside a cell: every `figcaption`
@@ -257,24 +280,25 @@ impl<'d> CellBlocks<'_, 'd> {
             if let Node::Text(text) = node.value() {
                 self.inline.push(text);
             } else if let Some(child) = ElementRef::wrap(node)
-                && child.value().name() != "figcaption"
+                && !is_caption(&child)
             {
                 self.child(&child);
             }
         }
         self.flush();
         for caption in std::mem::replace(&mut self.figcaptions, outer) {
-            self.caption(&caption);
+            self.caption(&caption, FIGURE);
         }
     }
 
     /// One `figcaption` as a caption block.
-    fn caption(&mut self, element: &ElementRef<'d>) {
+    fn caption(&mut self, element: &ElementRef<'d>, role: &str) {
         let mut inline = Inline::default();
         cell_runs(element, &mut inline, false);
         let hyperlink = inline.hyperlink().or_else(|| first_href(element));
         let (text, spans) = inline.take();
         let mut block = cell_text_block(pb::BlockLabel::Caption, text, spans, self.source);
+        block.role = role.to_owned();
         block.hyperlink = hyperlink;
         block.anchor_id = anchor_of(element);
         self.blocks.push(into_cell_text(block));
@@ -289,17 +313,17 @@ impl<'d> CellBlocks<'_, 'd> {
             if SKIPPED.contains(&name) {
                 continue;
             }
-            let outer = self.href;
-            if name == "a" && link_mark(&child).is_some() {
-                self.href = child.attr("href").map(str::trim);
-            }
+            let outer = (name == "a" && link_mark(&child).is_some())
+                .then(|| std::mem::replace(&mut self.href, Href::of(&child)));
             let pictures = own_pictures(&child);
             if !pictures.is_empty() {
                 self.pictures(name, pictures);
             } else if name != "svg" {
                 self.pictures_in(&child);
             }
-            self.href = outer;
+            if let Some(outer) = outer {
+                self.href = outer;
+            }
         }
     }
 
@@ -307,7 +331,9 @@ impl<'d> CellBlocks<'_, 'd> {
     /// for it, an `<img>` else with its alternative text.
     fn pictures(&mut self, name: &str, pictures: Vec<Image>) {
         for mut image in pictures {
-            image.hyperlink = image.hyperlink.or_else(|| self.href.map(str::to_owned));
+            if image.hyperlink.is_none() {
+                image.hyperlink = self.href.as_mut().and_then(Href::copy);
+            }
             let alt = (name == "img").then(|| alt_caption(&image)).flatten();
             self.blocks.push(cell_image_block(image, self.source));
             let captions = std::mem::take(&mut self.figcaptions);
@@ -318,8 +344,9 @@ impl<'d> CellBlocks<'_, 'd> {
                 block.hyperlink = alt.hyperlink;
                 self.blocks.push(into_cell_text(block));
             }
-            for caption in captions {
-                self.caption(&caption);
+            let roles = std::iter::once("").chain(std::iter::repeat(FIGURE));
+            for (caption, role) in captions.into_iter().zip(roles) {
+                self.caption(&caption, role);
             }
         }
     }

@@ -53,6 +53,7 @@ use crate::document::v1 as doc;
 use crate::proto::v1 as pb;
 use crate::{COLLECTOR, VERSION};
 
+mod captions;
 mod table;
 
 use table::{PendingTable, cell_footprint};
@@ -419,7 +420,7 @@ impl DocumentFold {
         self.register_refs(index, &self_ref, block);
         self.link_child(&parent, &self_ref);
         if label == pb::BlockLabel::Caption {
-            self.bind_caption(self_ref.clone());
+            self.bind_caption(self_ref.clone(), &block.role);
         }
         if matches!(label, pb::BlockLabel::Title | pb::BlockLabel::SectionHeader) {
             // The heading ladder is the document's own table of contents;
@@ -441,24 +442,6 @@ impl DocumentFold {
             // A Document with no name is worse than one named after its own
             // title item.
             self.document.name.clone_from(&block.text);
-        }
-    }
-
-    /// A caption item just created: the picture right before it takes it,
-    /// otherwise it waits for the picture right after it.
-    fn bind_caption(&mut self, caption_ref: String) {
-        match std::mem::take(&mut self.adjacent) {
-            Adjacent::Picture(picture_ref) => {
-                if let Some(picture) = self.picture_at(&picture_ref) {
-                    picture.captions.push(reference(&caption_ref));
-                }
-                // One caption per picture from adjacency: a second caption
-                // block belongs to whatever comes next, not to the same
-                // picture twice.
-            }
-            Adjacent::Nothing | Adjacent::Caption(_) => {
-                self.adjacent = Adjacent::Caption(caption_ref);
-            }
         }
     }
 

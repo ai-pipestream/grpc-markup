@@ -31,6 +31,12 @@ use crate::proto::v1 as pb;
 /// its depth times the cuts. Real prose nests a handful.
 const MAX_RESUMED_RUNS: usize = 16;
 
+/// How many bytes of text the copies of one run may add up to when an
+/// [`Inline::cut`] repeats it. A link with a destination of a few hundred
+/// bytes goes on over hundreds of cuts; one of a hundred kilobytes is not
+/// written out again.
+pub const MAX_RESUMED_BYTES: usize = 64 * 1024;
+
 /// What one open run carries, before its offsets are known.
 #[derive(Debug, Clone)]
 pub struct Mark {
@@ -140,6 +146,26 @@ impl Mark {
             && self.style_name.is_none()
             && self.annotation.is_none()
     }
+
+    /// The bytes of text a copy of the mark holds.
+    fn text_len(&self) -> usize {
+        [
+            &self.hyperlink,
+            &self.link_title,
+            &self.anchor_id,
+            &self.reference,
+            &self.raw,
+            &self.font_family,
+            &self.color,
+            &self.language,
+            &self.style_name,
+            &self.annotation,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum()
+    }
 }
 
 /// One inline text being flattened, with the runs recorded.
@@ -154,6 +180,9 @@ pub struct Inline {
     /// Open marks, innermost last, each with the offset it started at once
     /// a character has landed inside it.
     open: Vec<(Mark, Option<u32>)>,
+    /// The bytes the copies of each open mark hold so far, by its place in
+    /// `open`; marks no cut has met have no entry.
+    resumed: Vec<usize>,
     /// Closed runs, in close order; [`Inline::take`] puts them in start
     /// order.
     spans: Vec<pb::InlineSpan>,
@@ -266,6 +295,7 @@ impl Inline {
         let Some((mark, start)) = self.open.pop() else {
             return;
         };
+        self.resumed.truncate(self.open.len());
         if mark.is_silent() {
             return;
         }
@@ -346,6 +376,7 @@ impl Inline {
         self.pending_space = false;
         self.chars = 0;
         self.open.clear();
+        self.resumed.clear();
         let visible = std::mem::take(&mut self.visible);
         let mut spans = std::mem::take(&mut self.spans);
         let buf = std::mem::take(&mut self.buf);
@@ -362,15 +393,23 @@ impl Inline {
 
     /// [`take`](Self::take) in the middle of the source's runs: a run that is
     /// still open covers the text so far, and goes on over the text after it.
-    /// Of more than [`MAX_RESUMED_RUNS`] open runs the inner ones end here.
+    /// Of more than [`MAX_RESUMED_RUNS`] open runs the inner ones end here,
+    /// and so does a run whose copies reach [`MAX_RESUMED_BYTES`].
     pub fn cut(&mut self) -> (String, Vec<pb::InlineSpan>) {
         let mut open = std::mem::take(&mut self.open);
-        for (mark, start) in open.iter_mut().rev() {
+        let mut resumed = std::mem::take(&mut self.resumed);
+        resumed.resize(open.len(), 0);
+        for ((mark, start), copied) in open.iter_mut().zip(&mut resumed).rev() {
             if let Some(start) = start.take()
                 && !mark.is_silent()
             {
-                self.spans
-                    .push(Self::finished(start, self.chars, mark.clone()));
+                *copied += mark.text_len();
+                let span = if *copied > MAX_RESUMED_BYTES {
+                    std::mem::take(mark)
+                } else {
+                    mark.clone()
+                };
+                self.spans.push(Self::finished(start, self.chars, span));
                 // The anchor is where the run begins.
                 mark.anchor_id = None;
             }
@@ -381,6 +420,7 @@ impl Inline {
         }
         let taken = self.take();
         self.open = open;
+        self.resumed = resumed;
         taken
     }
 
@@ -393,6 +433,7 @@ impl Inline {
         self.pending_space = false;
         self.chars = 0;
         self.open.clear();
+        self.resumed.clear();
         let _ = std::mem::take(&mut self.visible);
         let mut spans = std::mem::take(&mut self.spans);
         let buf = std::mem::take(&mut self.buf);

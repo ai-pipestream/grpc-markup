@@ -174,7 +174,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     );
     emitter.warn_n(
         pb::WarningCode::UnmappedConstruct,
-        "a hidden html or body element was read as shown",
+        "a hidden html, head or body element was read as shown",
         hidden.page,
     );
     let flattened = flatten_deep_subtrees(&mut html);
@@ -930,14 +930,17 @@ impl<'d> Walk<'_, '_, 'd> {
     /// `figure`: its content in order, with every `figcaption` right after
     /// the first image wherever the source wrote it, or last when the
     /// figure holds no image. HTML allows one; a second keeps its text, and
-    /// only the first is the caption of the picture.
+    /// only the first is the caption of the picture. The others have the role
+    /// `figure`: they caption this figure, never a picture next to it. A
+    /// `figcaption` without text is read as content, for the picture it may
+    /// hold.
     fn figure(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         let outer = std::mem::replace(&mut self.figcaptions, figcaptions(element));
         for node in element.children() {
             if let Node::Text(text) = node.value() {
                 self.buffer.get_or_insert_default().push(text);
             } else if let Some(child) = ElementRef::wrap(node)
-                && child.value().name() != "figcaption"
+                && !is_caption(&child)
             {
                 self.element(&child)?;
             }
@@ -946,11 +949,11 @@ impl<'d> Walk<'_, '_, 'd> {
         let unclaimed = std::mem::replace(&mut self.figcaptions, outer);
         unclaimed
             .iter()
-            .try_for_each(|caption| self.caption(caption))
+            .try_for_each(|caption| self.caption(caption, FIGURE))
     }
 
     /// One `figcaption` as a caption block.
-    fn caption(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
+    fn caption(&mut self, element: &ElementRef<'d>, role: &str) -> Result<(), ParseError> {
         let (text, spans, hyperlink) = self.flatten(element)?;
         if text.is_empty() {
             return Ok(());
@@ -961,6 +964,7 @@ impl<'d> Walk<'_, '_, 'd> {
         let hyperlink = hyperlink.or_else(|| first_href(element));
         self.emit(Block {
             label: pb::BlockLabel::Caption,
+            role: role.to_owned(),
             text,
             hyperlink,
             spans,
@@ -977,9 +981,11 @@ impl<'d> Walk<'_, '_, 'd> {
         if captions.is_empty() {
             return alt.map_or(Ok(()), |caption| self.emit(caption));
         }
+        let roles = std::iter::once("").chain(std::iter::repeat(FIGURE));
         captions
             .iter()
-            .try_for_each(|caption| self.caption(caption))
+            .zip(roles)
+            .try_for_each(|(caption, role)| self.caption(caption, role))
     }
 
     /// The pictures an element other than `<img>` places, if any. A source
@@ -1013,13 +1019,30 @@ impl<'d> Walk<'_, '_, 'd> {
     }
 }
 
-/// The captions a figure declares, blank ones left out.
+/// The role of a caption that belongs to a figure and to no picture in it.
+const FIGURE: &str = "figure";
+
+/// The captions a figure declares, those without text left out.
 fn figcaptions<'d>(figure: &ElementRef<'d>) -> Vec<ElementRef<'d>> {
-    figure
-        .child_elements()
-        .filter(|child| child.value().name() == "figcaption")
-        .filter(|caption| caption.text().any(|run| !run.trim().is_empty()))
-        .collect()
+    figure.child_elements().filter(is_caption).collect()
+}
+
+/// Whether an element is a `figcaption` whose text the fold reads.
+fn is_caption(element: &ElementRef<'_>) -> bool {
+    if element.value().name() != "figcaption" {
+        return false;
+    }
+    let mut stack = vec![**element];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) if !text.trim().is_empty() => return true,
+            Node::Element(element) if !SKIPPED.contains(&element.name()) => {
+                stack.extend(node.children());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The caption an `<img>`'s alternative text makes, when it has one.

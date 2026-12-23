@@ -18,6 +18,7 @@ use grpc_markup::document_fold::integrity_errors;
 use grpc_markup::parse::{self, Cancel, ParseConfig, ParseError};
 use grpc_markup::proto::v1 as pb;
 use grpc_markup::sniff::Format;
+use prost::Message;
 
 /// The blocking pool's default thread stack.
 const BLOCKING_STACK: usize = 2 * 1024 * 1024;
@@ -269,6 +270,37 @@ fn hidden_tables_and_drawings_in_each_other_stay_linear() {
         let outcome = hostile(Format::Html, document);
         outcome.status();
         outcome.within(BOUND);
+    }
+}
+
+#[test]
+fn a_drawing_nested_past_any_stack_is_flattened_on_a_page_that_hides_something() {
+    let nested = "<g>".repeat(20_000);
+    for document in [
+        format!("<p hidden></p>seen<svg width=99 height=99>{nested}<path d='M0 0'/>"),
+        format!("<div hidden><svg width=99 height=99>{nested}<path d='M0 0'/></svg></div>seen"),
+    ] {
+        let outcome = hostile(Format::Html, document);
+        outcome.within(BOUND);
+        assert_eq!(outcome.text(), "seen\n");
+    }
+}
+
+#[test]
+fn a_long_link_around_many_pictures_of_a_cell_is_not_copied_for_each() {
+    let long = "h".repeat(100_000);
+    let pictures = "a<img src=x>".repeat(2_000);
+    for document in [
+        format!("<table><tr><td><a href='{long}'>{pictures}</a>"),
+        format!("<table><tr><td><abbr title='{long}'>{pictures}</abbr>"),
+        format!("<table><tr><td><h2><a href='{long}'>{pictures}</a></h2>"),
+    ] {
+        let source = document.len();
+        let outcome = hostile(Format::Html, document);
+        outcome.status();
+        outcome.within(BOUND);
+        let sent: usize = outcome.events.iter().map(Message::encoded_len).sum();
+        assert!(sent < 20 * source, "{sent} bytes for {source}");
     }
 }
 

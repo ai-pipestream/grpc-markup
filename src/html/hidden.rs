@@ -14,6 +14,7 @@ use scraper::node::Node;
 use scraper::{ElementRef, Html};
 
 use super::{SKIPPED, own_pictures};
+use crate::html_pictures::VECTOR_CONTENT;
 
 /// What [`drop_hidden`] did to a page.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,8 +22,8 @@ pub(super) struct Hidden {
     /// The outermost hidden elements that held text or a picture, all of
     /// it left out.
     pub(super) elements: u64,
-    /// The `html` and `body` elements declared hidden, which are read as if
-    /// they were not: a page often hides itself until its script has run,
+    /// The `html`, `head` and `body` elements declared hidden, which are read
+    /// as if they were not: a page often hides itself until its script has run,
     /// and an empty parse would lose the document.
     pub(super) page: u64,
 }
@@ -71,10 +72,21 @@ pub(super) fn drop_hidden(html: &mut Html) -> Hidden {
         if let Some(element) = ElementRef::wrap(visit.node) {
             let name = element.value().name();
             let style = Style::of(&element);
-            if matches!(name, "html" | "body") {
+            if matches!(name, "html" | "head" | "body") {
                 found.page += u64::from(style.removes_box || style.visible == Some(false));
+            }
+            // What is skipped anyway is reported as skipped, hidden or not.
+            if SKIPPED.contains(&name) {
+                continue;
+            }
+            if matches!(name, "html" | "body") {
+                // Read as shown.
             } else if style.removes_box {
-                found.elements += u64::from(holds_content(&element));
+                let left_out = holds_content(&element);
+                match visit.region {
+                    Some(region) => regions[region] |= left_out,
+                    None => found.elements += u64::from(left_out),
+                }
                 detach.push(visit.node.id());
                 continue;
             } else {
@@ -87,11 +99,23 @@ pub(super) fn drop_hidden(html: &mut Html) -> Hidden {
                     Some(false) | None => {}
                 }
             }
-            if SKIPPED.contains(&name) {
-                continue;
-            }
             is_leaf = matches!(name, "img" | "svg" | "object" | "embed" | "hr");
             is_content = !own_pictures(&element).is_empty();
+            if name == "svg" && is_content {
+                let drawing = Drawing::of(&element, visit.region.is_none());
+                if drawing.shown {
+                    let left_out = !drawing.hidden_images.is_empty();
+                    match visit.region.take() {
+                        Some(region) => regions[region] |= left_out,
+                        None => found.elements += u64::from(left_out),
+                    }
+                    detach.extend(drawing.hidden_images);
+                } else if visit.region.is_none() {
+                    found.elements += 1;
+                    detach.push(visit.node.id());
+                    continue;
+                }
+            }
             if name == "table" && visit.region.is_some() {
                 tables.push(HiddenTable {
                     id: visit.node.id(),
@@ -135,6 +159,40 @@ pub(super) fn drop_hidden(html: &mut Html) -> Hidden {
         html.tree.get_mut(id).expect("a node of this tree").detach();
     }
     found
+}
+
+/// What of a drawing is on the page.
+struct Drawing {
+    /// Something in it is drawn.
+    shown: bool,
+    /// The `<image>`s in it that are not. What it draws itself keeps its own
+    /// styles when it is written out as a picture.
+    hidden_images: Vec<ego_tree::NodeId>,
+}
+
+impl Drawing {
+    /// Read an `<svg>` that is itself `visible` or not.
+    fn of(svg: &ElementRef<'_>, visible: bool) -> Self {
+        let mut drawing = Self {
+            shown: false,
+            hidden_images: Vec::new(),
+        };
+        // Each node with its inherited visibility, and whether it has a box.
+        let mut stack: Vec<_> = svg.child_elements().map(|el| (el, visible, true)).collect();
+        while let Some((element, inherited, boxed)) = stack.pop() {
+            let style = Style::of(&element);
+            let visible = style.visible.unwrap_or(inherited);
+            let boxed = boxed && !style.removes_box;
+            let name = element.value().name();
+            if name == "image" && !(visible && boxed) {
+                drawing.hidden_images.push(element.id());
+            } else if name == "image" || VECTOR_CONTENT.contains(&name) {
+                drawing.shown |= visible && boxed;
+            }
+            stack.extend(element.child_elements().map(|el| (el, visible, boxed)));
+        }
+        drawing
+    }
 }
 
 /// Whether a node is an element of this name.

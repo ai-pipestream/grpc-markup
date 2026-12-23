@@ -4,11 +4,14 @@
 
 mod common;
 
-use common::{client, images, options, parse_ok, status, table_rows, table_starts, text_blocks};
+use common::{
+    client, images, info, meta_scalar, options, parse_ok, status, table_rows, table_starts,
+    text_blocks,
+};
 use grpc_markup::proto::v1 as pb;
 
 const LEFT_OUT: &str = "hidden HTML elements left out";
-const PAGE_SHOWN: &str = "a hidden html or body element was read as shown";
+const PAGE_SHOWN: &str = "a hidden html, head or body element was read as shown";
 
 /// The text blocks of a page, and how often `message` was warned about.
 async fn read(html: &str, message: &str) -> (Vec<String>, u64) {
@@ -48,6 +51,15 @@ async fn a_later_declaration_shows_an_element_again() {
 <p style="display:none; display:nonsense">hidden</p>"#;
     let (blocks, left_out) = read(html, LEFT_OUT).await;
     assert_eq!(blocks, ["one", "two", "three", "four", "five"]);
+    assert_eq!(left_out, 1);
+}
+
+#[tokio::test]
+async fn only_the_outermost_hidden_element_is_counted() {
+    let html = r#"<p>seen</p><div style="visibility:hidden">outer
+<div style="display:none">inner</div><p hidden>inner</p></div>"#;
+    let (blocks, left_out) = read(html, LEFT_OUT).await;
+    assert_eq!(blocks, ["seen"]);
     assert_eq!(left_out, 1);
 }
 
@@ -126,4 +138,69 @@ async fn a_hidden_page_is_read_and_reported() {
         );
         assert_eq!(read(html, LEFT_OUT).await.1, 0, "{html}");
     }
+}
+
+#[tokio::test]
+async fn a_hidden_head_keeps_the_title_and_the_metadata() {
+    let html = r#"<html><head style="display:none"><title>Name</title><meta name="author" content="Ada"></head><body>text</body></html>"#;
+    let client = client().await;
+    let events = parse_ok(&client, html, options(pb::MarkupFormat::Html)).await;
+    let info = info(&events);
+    assert_eq!(info.title.as_deref(), Some("Name"));
+    assert_eq!(meta_scalar(&info.metadata["meta.author"]), "Ada");
+    let (blocks, shown) = read(html, PAGE_SHOWN).await;
+    assert_eq!((blocks, shown), (vec!["text".to_owned()], 1));
+}
+
+#[tokio::test]
+async fn a_skipped_element_is_reported_as_skipped_when_it_is_hidden_too() {
+    let client = client().await;
+    let mut reports = Vec::new();
+    for hidden in ["", " hidden"] {
+        let html = format!("<body><button{hidden}>press</button><p>text</p></body>");
+        let events = parse_ok(&client, &html, options(pb::MarkupFormat::Html)).await;
+        let warnings = &status(&events).warnings;
+        assert!(!warnings.is_empty(), "{html}");
+        reports.push(warnings.clone());
+    }
+    assert_eq!(reports[0], reports[1]);
+}
+
+#[tokio::test]
+async fn the_images_of_a_drawing_are_hidden_one_by_one() {
+    let image = |style: &str| format!(r#"<image href="{style}.png" style="{style}"/>"#);
+    let [shown, hidden, gone] = ["visibility:visible", "visibility:hidden", "display:none"];
+    let client = client().await;
+    for (outer, inner, expected, left_out) in [
+        (hidden, image(shown), vec![format!("{shown}.png")], 0),
+        (
+            hidden,
+            image(shown) + &image(""),
+            vec![format!("{shown}.png")],
+            1,
+        ),
+        (hidden, image(""), vec![], 1),
+        (
+            "",
+            image(gone) + &image("color:red"),
+            vec!["color:red.png".to_owned()],
+            1,
+        ),
+        ("", image(hidden), vec![], 1),
+        (
+            "",
+            format!("<g style='{gone}'>{}</g>", image(shown)),
+            vec![],
+            1,
+        ),
+    ] {
+        let html = format!(r#"<p>t</p><svg width="99" height="99" style="{outer}">{inner}</svg>"#);
+        let events = parse_ok(&client, &html, options(pb::MarkupFormat::Html)).await;
+        let sources: Vec<String> = images(&events).iter().map(|i| i.src.clone()).collect();
+        assert_eq!(sources, expected, "{html}");
+        assert_eq!(read(&html, LEFT_OUT).await.1, left_out, "{html}");
+    }
+    let drawn = r#"<svg width="99" height="99" style="visibility:hidden"><g style="visibility:visible"><path d="M0 0"/></g></svg>"#;
+    let events = parse_ok(&client, drawn, options(pb::MarkupFormat::Html)).await;
+    assert_eq!(images(&events).len(), 1);
 }

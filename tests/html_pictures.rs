@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{blocks_labelled, client, document, options, parse_ok, spanned, table_rows, texts};
+use common::{
+    blocks_labelled, client, document, images, options, parse_ok, spanned, table_rows, texts,
+};
 use grpc_markup::document::v1 as doc;
 use grpc_markup::document_fold::integrity_errors;
 use grpc_markup::proto::v1 as pb;
@@ -256,4 +258,59 @@ async fn every_figcaption_keeps_its_text() {
         cell_blocks(&format!("<table><tr><td>{figure}</td></tr></table>")).await,
         ["image a.png", "caption first", "caption second"]
     );
+}
+
+#[tokio::test]
+async fn a_picture_in_a_figcaption_without_text_is_kept() {
+    let linked = r#"<figure><figcaption><a href="/full"><img src="photo.jpg" alt="Photo"></a></figcaption></figure>"#;
+    let logo = r#"<figure><img src="m.png"><figcaption><button>Zoom</button><img src="logo.png"></figcaption></figure>"#;
+    let client = client().await;
+    for (html, expected) in [
+        (linked, vec!["photo.jpg"]),
+        (logo, vec!["m.png", "logo.png"]),
+    ] {
+        let events = parse_ok(&client, html, with_document()).await;
+        let sources: Vec<&str> = images(&events).iter().map(|i| i.src.as_str()).collect();
+        assert_eq!(sources, expected, "{html}");
+    }
+    let events = parse_ok(&client, linked, with_document()).await;
+    assert_eq!(images(&events)[0].hyperlink.as_deref(), Some("/full"));
+    let cell = |figure: &str| format!("<table><tr><td>{figure}</td></tr></table>");
+    assert_eq!(
+        cell_blocks(&cell(linked)).await,
+        ["image photo.jpg", "caption photo"]
+    );
+    assert_eq!(
+        cell_blocks(&cell(logo)).await,
+        ["image m.png", "image logo.png"]
+    );
+}
+
+#[tokio::test]
+async fn the_caption_of_a_figure_without_a_picture_stays_off_the_pictures_around_it() {
+    let table =
+        "<figure><figcaption>Table 1</figcaption><table><tr><td>1</td></tr></table></figure>";
+    let text = "<figure><figcaption>Listing 1</figcaption></figure>";
+    let chart = r#"<figure><img src="chart.png"><figcaption>Figure 1</figcaption></figure>"#;
+    let bare = r#"<img src="bare.png">"#;
+    let two = r#"<figure><img src="two.png"><figcaption>one</figcaption><figcaption>two</figcaption></figure>"#;
+    let client = client().await;
+    for (body, expected) in [
+        (format!("{table}{chart}"), vec![vec!["Figure 1"]]),
+        (
+            format!("{bare}{text}{chart}"),
+            vec![vec![], vec!["Figure 1"]],
+        ),
+        (format!("{two}{bare}"), vec![vec!["one"], vec![]]),
+    ] {
+        for html in [
+            body.clone(),
+            format!("<table><tr><td>{body}</td></tr></table>"),
+        ] {
+            let events = parse_ok(&client, &html, with_document()).await;
+            let document = document(&events).expect("the fold was requested");
+            assert_eq!(integrity_errors(document), Vec::<String>::new());
+            assert_eq!(picture_captions(document), expected, "{html}");
+        }
+    }
 }
