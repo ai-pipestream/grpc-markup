@@ -5,8 +5,9 @@
 use std::collections::VecDeque;
 
 use super::{Caption, Lifted, Token};
+use crate::latex::parser::Node;
 use crate::latex::shows::Shows;
-use crate::latex::vocab::FloatKind;
+use crate::latex::vocab::{FloatKind, FloatScope, TABULAR_ENVS, float_env, is_picture};
 
 /// What a caption or a label names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,129 +37,104 @@ pub(in crate::latex) struct Float {
     ahead: VecDeque<(usize, Option<(usize, Target)>)>,
 }
 
-/// The captions of one kind, and how far the walk is in them.
-#[derive(Default)]
+/// The captions of one kind, by the item they go with.
 struct Queue {
     captions: VecDeque<Caption>,
-    pace: Pace,
-}
-
-/// Counts the groups of captions of a float.
-///
-/// A float can show several pictures, each with a caption, all of them above
-/// their picture or all below. What stands first tells which, and a new
-/// group begins where that order starts over. Where there are as many
-/// captions as pictures, they go together in order, wherever they stand.
-#[derive(Default)]
-struct Pace {
-    /// Each item is a group of its own.
-    paired: bool,
-    /// How many items came before, when they are paired.
+    /// How many items of the kind came by.
     items: usize,
-    group: usize,
-    captions_first: Option<bool>,
-    /// What came last: a caption, or else an item.
-    after_caption: Option<bool>,
-}
-
-impl Pace {
-    /// Pass a caption, and return its group.
-    fn caption(&mut self) -> usize {
-        if *self.captions_first.get_or_insert(true) && self.after_caption == Some(false) {
-            self.group += 1;
-        }
-        self.after_caption = Some(true);
-        self.group
-    }
-
-    /// Pass a picture or a table, and return its group.
-    fn item(&mut self) -> usize {
-        if self.paired {
-            self.items += 1;
-            return self.items - 1;
-        }
-        if !*self.captions_first.get_or_insert(false) && self.after_caption == Some(true) {
-            self.group += 1;
-        }
-        self.after_caption = Some(false);
-        self.group
-    }
 }
 
 impl Queue {
-    /// Number the captions by the groups `tokens` make. Captions behind the
-    /// last item belong to it, whatever the order before was.
-    fn new(kind: FloatKind, tokens: &[Token], mut captions: VecDeque<Caption>) -> Self {
-        let items = tokens
-            .iter()
-            .filter(|token| matches!(token, Token::Item(shown) if *shown == kind))
-            .count();
-        if items == captions.len() {
-            for (group, caption) in captions.iter_mut().enumerate() {
-                caption.group = group;
-            }
-            return Self {
-                captions,
-                pace: Pace {
-                    paired: true,
-                    ..Pace::default()
-                },
-            };
-        }
-        let mut pace = Pace::default();
-        let mut next = captions.iter_mut().peekable();
-        for token in tokens {
-            match token {
-                Token::Caption(order) => {
-                    if let Some(caption) = next.next_if(|caption| caption.order == *order) {
-                        caption.group = pace.caption();
-                    }
-                }
-                Token::Item(shown) if *shown == kind => {
-                    pace.item();
-                }
-                Token::Item(_) => {}
-            }
-        }
-        if pace.captions_first == Some(true) && pace.after_caption == Some(true) {
-            for caption in captions.iter_mut().rev() {
-                if caption.group < pace.group || pace.group == 0 {
-                    break;
-                }
-                caption.group -= 1;
-            }
-        }
+    fn new(mut captions: Vec<Caption>) -> Self {
+        captions.sort_by_key(|caption| caption.item);
         Self {
-            captions,
-            pace: Pace {
-                captions_first: pace.captions_first,
-                ..Pace::default()
-            },
+            captions: captions.into(),
+            items: 0,
         }
     }
 
     /// The captions of the next item.
     fn claim(&mut self) -> Vec<Caption> {
-        let group = self.pace.item();
-        let count = self
-            .captions
-            .iter()
-            .take_while(|caption| caption.group <= group)
-            .count();
+        let item = self.items;
+        self.items += 1;
+        let captions = self.captions.iter();
+        let count = captions.take_while(|caption| caption.item <= item).count();
         self.captions.drain(..count).collect()
     }
 }
 
+/// The item of a caption that goes with none.
+const LOOSE: usize = usize::MAX;
+
+/// One thing in the line of captions, pictures and tables of a float.
+#[derive(Clone, Copy)]
+enum Slot {
+    Item {
+        kind: FloatKind,
+        /// Its place among all of its kind.
+        place: usize,
+        /// True in a box with a caption of its own.
+        captioned: bool,
+    },
+    Caption {
+        kind: FloatKind,
+        /// Its place in [`Lifted::captions`]; none for one without text.
+        order: Option<usize>,
+        starred: bool,
+    },
+}
+
+/// The item each caption of `line` goes with, in order; `None` for one that
+/// goes with none. No list at all when the captions stand together and are
+/// not one for each item: they are those of the whole float.
+///
+/// As many captions as items go with them in order, wherever they stand.
+/// Those without a number do not count for that beside others, since they
+/// are often notes. Otherwise a caption goes with the item it stands at,
+/// below it or above it as the first one does.
+fn items_of_captions(line: &[Slot]) -> Option<Vec<Option<usize>>> {
+    let mut items = 0_usize;
+    let mut stands = Vec::new();
+    for slot in line {
+        match slot {
+            Slot::Item { .. } => items += 1,
+            Slot::Caption { starred, .. } => stands.push((items, *starred)),
+        }
+    }
+    let last = items.checked_sub(1)?;
+    let numbered = stands.iter().filter(|(_, starred)| !starred).count();
+    if numbered == items || (numbered == 0 && stands.len() == items) {
+        let mut next = 0..items;
+        let pair = |&(before, starred): &(usize, bool)| {
+            if starred && numbered > 0 {
+                Some(before.saturating_sub(1))
+            } else {
+                next.next()
+            }
+        };
+        return Some(stands.iter().map(pair).collect());
+    }
+    let first = stands.first()?.0;
+    if stands.iter().all(|(before, _)| *before == first) {
+        return None;
+    }
+    let above = first == 0;
+    let near = |&(before, starred): &(usize, bool)| match (above, before == items) {
+        // Below the last item, where the others stand above theirs.
+        (true, true) if starred && items > 1 => None,
+        (true, _) => Some(before.min(last)),
+        (false, _) => Some(before.saturating_sub(1)),
+    };
+    Some(stands.iter().map(near).collect())
+}
+
 impl Float {
     /// A float of `kind` whose body holds what `shows` says.
-    pub(super) fn new(kind: FloatKind, part: bool, shows: Shows, lifted: &mut Lifted) -> Self {
+    pub(super) fn new(kind: FloatKind, part: bool, shows: Shows, lifted: &mut Lifted<'_>) -> Self {
         let shown = |kind| match kind {
             FloatKind::Figure => shows.has(Shows::PICTURE),
             FloatKind::Table => shows.has(Shows::TABLE),
         };
-        if shown(kind) && shown(kind.other()) {
-            lifted.tell_kinds_apart();
-        }
         // A float that shows only the other kind is that kind.
         let target = |kind: FloatKind| match (shown(kind), shown(kind.other())) {
             (true, _) => Target::Kind(kind),
@@ -176,19 +152,20 @@ impl Float {
             Target::Kind(shown) if shown != kind && has_figure && has_table => Target::Nothing,
             target => target,
         };
-        let mut figures = VecDeque::new();
-        let mut tables = VecDeque::new();
+        lifted.match_up(shown(kind) && shown(kind.other()), named);
+        let mut figures = Vec::new();
+        let mut tables = Vec::new();
         let mut others = VecDeque::new();
         let mut targets = Vec::with_capacity(lifted.captions.len());
         for caption in std::mem::take(&mut lifted.captions) {
             let target = match caption.role {
-                Some(_) => Target::Nothing,
-                None => named(caption.kind),
+                None if caption.item != LOOSE => named(caption.kind),
+                _ => Target::Nothing,
             };
             targets.push(target);
             match target {
-                Target::Kind(FloatKind::Figure) => figures.push_back(caption),
-                Target::Kind(FloatKind::Table) => tables.push_back(caption),
+                Target::Kind(FloatKind::Figure) => figures.push(caption),
+                Target::Kind(FloatKind::Table) => tables.push(caption),
                 Target::Any | Target::Nothing => others.push_back(caption),
             }
         }
@@ -201,8 +178,8 @@ impl Float {
             part,
             target: target(kind),
             label: lifted.label.take(),
-            figures: Queue::new(FloatKind::Figure, &lifted.tokens, figures),
-            tables: Queue::new(FloatKind::Table, &lifted.tokens, tables),
+            figures: Queue::new(figures),
+            tables: Queue::new(tables),
             others,
             ahead,
         }
@@ -221,8 +198,7 @@ impl Float {
         // Those before it stood where the walk does not come by.
         let at = self.ahead.iter().position(|(step, _)| *step == claim)?;
         let (order, target) = self.ahead.drain(..=at).next_back()?.1?;
-        if let Target::Kind(kind) = target {
-            self.queue(kind).pace.caption();
+        if matches!(target, Target::Kind(_)) {
             return None;
         }
         let at = self
@@ -265,22 +241,149 @@ impl Float {
     }
 }
 
-impl Lifted {
-    /// In a float with pictures and tables and as many captions as both
-    /// together, none stating its type, each caption is of the kind
-    /// of the item it goes with.
-    fn tell_kinds_apart(&mut self) {
-        let items = self.tokens.iter().filter_map(|token| match token {
-            Token::Item(kind) => Some(*kind),
-            Token::Caption(_) => None,
-        });
-        if self.captions.iter().any(|caption| caption.stated)
-            || items.clone().count() != self.captions.len()
-        {
+impl Lifted<'_> {
+    /// The captions in line with the pictures and tables they stand among.
+    fn line(&self) -> Vec<Slot> {
+        let mut line = Vec::with_capacity(self.tokens.len());
+        let mut counts = (0, 0);
+        for token in &self.tokens {
+            match token {
+                Token::Caption(order) => {
+                    let caption = &self.captions[*order];
+                    if caption.role.is_none() {
+                        line.push(Slot::Caption {
+                            kind: caption.kind,
+                            order: Some(*order),
+                            starred: caption.starred,
+                        });
+                    }
+                }
+                Token::Blank(kind) => line.push(Slot::Caption {
+                    kind: *kind,
+                    order: None,
+                    starred: false,
+                }),
+                Token::Items(node) => {
+                    items_in(std::slice::from_ref(*node), false, &mut counts, &mut line);
+                }
+            }
+        }
+        // A picture that has its caption leaves these to the others.
+        let bare = |slot: &Slot| {
+            matches!(
+                slot,
+                Slot::Item {
+                    captioned: false,
+                    ..
+                }
+            )
+        };
+        if line.iter().any(bare) {
+            line.retain(|slot| bare(slot) || matches!(slot, Slot::Caption { .. }));
+        }
+        line
+    }
+
+    /// Give each caption its item, or [`LOOSE`] for none. `both` is
+    /// true in a float that shows pictures and tables, where captions that
+    /// do not state their type are of that of their item.
+    fn match_up(&mut self, both: bool, named: impl Fn(FloatKind) -> Target) {
+        // One caption and one thing to show, as most floats have.
+        if self.captions.is_empty() || (self.captions.len() == 1 && self.tokens.len() < 3) {
             return;
         }
-        for (caption, kind) in self.captions.iter_mut().zip(items) {
-            caption.kind = kind;
+        let line = self.line();
+        if both
+            && !self.captions.iter().any(|caption| caption.stated)
+            && let Some(items) = items_of_captions(&line)
+        {
+            self.place(&line, &items, true);
+            return;
         }
+        for kind in [FloatKind::Figure, FloatKind::Table] {
+            let mut own = line.clone();
+            own.retain(|slot| match slot {
+                Slot::Item { kind: shown, .. } => *shown == kind,
+                Slot::Caption { kind: stated, .. } => named(*stated) == Target::Kind(kind),
+            });
+            // Those of the whole float are at its first item.
+            let items = items_of_captions(&own).unwrap_or_else(|| vec![Some(0); own.len()]);
+            self.place(&own, &items, false);
+        }
+    }
+
+    /// Write the items down that [`items_of_captions`] found for `line`, and
+    /// their kinds where they tell those of the captions.
+    fn place(&mut self, line: &[Slot], items: &[Option<usize>], tells_kind: bool) {
+        let mut places = Vec::new();
+        for slot in line {
+            if let Slot::Item { kind, place, .. } = slot {
+                places.push((*kind, *place));
+            }
+        }
+        let captions = line.iter().filter_map(|slot| match slot {
+            Slot::Caption { order, .. } => Some(*order),
+            Slot::Item { .. } => None,
+        });
+        for (order, item) in captions.zip(items) {
+            match (order, item) {
+                (Some(order), Some(item)) => {
+                    if let Some(place) = places.get(*item) {
+                        let caption = &mut self.captions[order];
+                        if tells_kind {
+                            caption.kind = place.0;
+                        }
+                        caption.item = place.1;
+                    }
+                }
+                (Some(order), None) => self.captions[order].item = LOOSE,
+                (None, _) => {}
+            }
+        }
+    }
+}
+
+/// The pictures and tables the walk will come by in `nodes`, in order.
+/// `captioned` is true in a box that has a caption, and `counts` says how
+/// many pictures and tables came before.
+fn items_in(nodes: &[Node], captioned: bool, counts: &mut (usize, usize), line: &mut Vec<Slot>) {
+    for node in nodes {
+        let (kind, count) = match node {
+            Node::Group(inner) => {
+                items_in(inner, captioned, counts, line);
+                continue;
+            }
+            Node::Macro { shows, .. } | Node::Environment { shows, .. } if !shows.has_item() => {
+                continue;
+            }
+            Node::Macro { name, .. } if is_picture(name) => (FloatKind::Figure, &mut counts.0),
+            Node::Macro { args, .. } => {
+                for arg in args {
+                    items_in(arg, captioned, counts, line);
+                }
+                continue;
+            }
+            Node::Environment {
+                name, body, shows, ..
+            } => {
+                let base = name.trim_end_matches('*');
+                if TABULAR_ENVS.contains(&base) {
+                    (FloatKind::Table, &mut counts.1)
+                } else {
+                    let scope = float_env(base).map(|(_, scope)| scope);
+                    let boxed = matches!(scope, Some(FloatScope::Whole | FloatScope::Box));
+                    let captioned = captioned || (boxed && shows.has(Shows::CAPTION));
+                    items_in(body, captioned, counts, line);
+                    continue;
+                }
+            }
+            Node::Text(_) | Node::Tab | Node::Math { .. } => continue,
+        };
+        line.push(Slot::Item {
+            kind,
+            place: *count,
+            captioned,
+        });
+        *count += 1;
     }
 }

@@ -277,6 +277,10 @@ async fn every_column_type_of_a_preamble_is_a_column() {
         ),
         (">{$}c<{$}>{\\bfseries}r", vec![plain(Center), plain(Right)]),
         (
+            ">{\\centering}*{2}{p{1cm}}l",
+            vec![wide(Center, "1cm"), wide(Justify, "1cm"), plain(Left)],
+        ),
+        (
             ">{\\bfseries\\centering\\arraybackslash}p{3cm}p{2cm}>{\\RaggedLeft}X",
             vec![wide(Center, "3cm"), wide(Justify, "2cm"), plain(Right)],
         ),

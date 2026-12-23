@@ -285,12 +285,18 @@ impl PreambleReader<'_> {
                 '*' => {
                     let count = next_group(&mut text).and_then(|n| n.trim().parse::<usize>().ok());
                     let outer = std::mem::take(&mut self.columns);
+                    let aligned = self.aligned.take();
                     self.read(next_group(&mut text).unwrap_or_default());
                     let once = std::mem::replace(&mut self.columns, outer);
                     let room = MAX_REPEATED_COLUMNS.saturating_sub(self.columns.len());
                     let wanted = count.unwrap_or(1).saturating_mul(once.len());
                     let kept = wanted.min(room.max(once.len()));
                     self.columns.extend(once.iter().cycle().take(kept).cloned());
+                    // A `>{..}` before it is for the first of them only.
+                    let first = self.columns.len() - kept;
+                    if let (Some(align), Some(column)) = (aligned, self.columns.get_mut(first)) {
+                        column.align = align as i32;
+                    }
                 }
                 // An option (`S[table-format=2.1]`) or a length macro.
                 '[' => text = text.split_once(']').map_or("", |(_, tail)| tail),

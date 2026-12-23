@@ -3,12 +3,11 @@
 //! Custom LaTeX macro definitions, expansion budget, and unmapped tally.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::parse::Cancel;
 
 use super::parser::{Node, Parser};
-use super::shows::Shows;
 use super::table::ColumnTypes;
 use super::vocab::{MATH_ENVS, VERBATIM_ENVS, is_structural, is_table_rule};
 use super::{MAX_ENV_NAME, MAX_NESTING};
@@ -18,7 +17,7 @@ use super::{MAX_ENV_NAME, MAX_NESTING};
 pub(super) const MAX_OPT_BYTES: usize = 4096;
 
 /// Maximum nesting depth for chained custom macro expansions.
-pub(super) const MAX_MACRO_DEPTH: usize = 16;
+const MAX_MACRO_DEPTH: usize = 16;
 
 /// A parsed `\newcommand`, `\renewcommand`, `\providecommand`, or zero-arg `\def`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,8 +28,6 @@ pub(super) struct CustomMacro {
     pub(super) opt_default: Option<String>,
     /// Raw LaTeX replacement body with `%` line comments stripped.
     pub(super) body: String,
-    /// The pictures and tables a call makes, its arguments aside.
-    pub(super) shows: Shows,
 }
 
 impl CustomMacro {
@@ -282,7 +279,6 @@ fn scan_newcommand_keyword(
                     num_args,
                     opt_default,
                     body: strip_latex_comments(raw_body),
-                    shows: Shows::default(),
                 },
             );
         }
@@ -541,7 +537,6 @@ fn scan_def_commands(
                 num_args: 0,
                 opt_default: None,
                 body: strip_latex_comments(raw_body),
-                shows: Shows::default(),
             },
         );
         rest = after_body;
@@ -639,7 +634,7 @@ pub(super) struct Macros {
     /// Captions, labels and environments a float around them has read, by
     /// the address of their list of nodes. The walk steps over them. The
     /// float takes its own out again when it ends, before the nodes can go.
-    claims: RefCell<HashSet<usize>>,
+    claims: RefCell<BTreeSet<usize>>,
     /// Set while a name is flattened, in which dashes and quotes are the
     /// characters themselves.
     pub(super) literal: Cell<bool>,

@@ -11,7 +11,7 @@ use crate::spans::{Inline, Mark};
 use super::flatten::{
     clean_math, expand_math_raw, flatten_into, flatten_macro, flatten_name, flatten_nodes,
 };
-use super::float::{Float, is_sub_float, label_in};
+use super::float::{Float, is_sub_float, label_in, stated_kind, stated_type};
 use super::macros::{Flattened, Macros, scan_balanced_brace};
 use super::parser::Node;
 use super::shows::Shows;
@@ -388,6 +388,10 @@ impl Walk<'_, '_> {
             }),
             "caption" | "captionof" if !arg_text.is_empty() => self.emitter.text_block(Block {
                 label: pb::BlockLabel::Caption,
+                role: match stated_type(name, args, &self.macros) {
+                    Some(stated) if stated_kind(&stated).is_none() => stated,
+                    _ => String::new(),
+                },
                 text: arg_text,
                 anchor_id: anchor,
                 ..Block::default()

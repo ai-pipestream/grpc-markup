@@ -21,6 +21,7 @@ use super::vocab::{FloatKind, FloatScope, SUB_FLOATS, TABULAR_ENVS, box_spec, fl
 use super::walk::{Ctx, Walk, label_key};
 
 mod claims;
+mod expand;
 
 pub(super) use claims::Float;
 
@@ -41,18 +42,22 @@ struct Caption {
     role: Option<String>,
     /// The label inside it or right behind it.
     label: Option<String>,
+    /// True without a number: often a note under the picture or its source.
+    starred: bool,
     /// Its place among the captions of the float.
     order: usize,
-    /// Which of several captions of its kind it goes with.
-    group: usize,
+    /// Which picture or table of its kind it goes with.
+    item: usize,
 }
 
 /// What stands in a float, as far as it tells which caption is whose.
-enum Token {
+enum Token<'n> {
     /// A caption, by its order.
     Caption(usize),
-    /// A picture or a table.
-    Item(FloatKind),
+    /// A caption that prints nothing, of the kind it states or its float has.
+    Blank(FloatKind),
+    /// Something with pictures or tables in it.
+    Items(&'n Node),
 }
 
 /// What was lifted out of a float's body.
@@ -60,13 +65,13 @@ enum Token {
 /// The nodes stay where they are: `claims` names them to the walk, which
 /// steps over them, so that no level of nested floats copies the levels
 /// under it.
-struct Lifted {
+struct Lifted<'n> {
     /// The kind of the float.
     kind: FloatKind,
     captions: Vec<Caption>,
     label: Option<String>,
     claims: Vec<usize>,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'n>>,
     /// Each caption the walk will step over: its claim, and its order, which
     /// one that prints nothing has not.
     steps: Vec<(usize, Option<usize>)>,
@@ -82,6 +87,15 @@ impl Walk<'_, '_> {
         body: &[Node],
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
+        // What macros of the document make belongs to the float like what is
+        // written in it.
+        let written;
+        let (body, shows) = if shows.has(Shows::CUSTOM) {
+            written = expand::written_out(body, &self.macros);
+            (written.as_slice(), Shows::of(&written))
+        } else {
+            (body, shows)
+        };
         let captioned = shows.has(Shows::CAPTION);
         let around = self.floats.last().map(|float| float.kind);
         let (kind, reads) = match scope {
@@ -122,12 +136,17 @@ impl Walk<'_, '_> {
         });
         if name == "subcaptionbox" {
             if args.len() > 1 {
-                lifted.caption(&args[0], None, &self.macros);
+                lifted.caption(&args[0], None, false, &self.macros);
             }
         } else if let Some(raw) = opt {
-            lifted.caption(&self.macros.parse(raw), None, &self.macros);
+            lifted.caption(&self.macros.parse(raw), None, false, &self.macros);
         }
-        let content = args.last().map(Vec::as_slice).unwrap_or_default();
+        let mut content = args.last().map(Vec::as_slice).unwrap_or_default();
+        let written;
+        if Shows::any(content, Shows::CUSTOM) {
+            written = expand::written_out(content, &self.macros);
+            content = &written;
+        }
         lift(content, &self.macros, &mut lifted);
         self.walk_float(true, lifted, content, ctx)
     }
@@ -135,7 +154,7 @@ impl Walk<'_, '_> {
     fn walk_float(
         &mut self,
         part: bool,
-        mut lifted: Lifted,
+        mut lifted: Lifted<'_>,
         body: &[Node],
         ctx: &Ctx,
     ) -> Result<(), ParseError> {
@@ -344,7 +363,7 @@ fn joined(captions: Vec<Caption>) -> Option<Caption> {
     Some(first)
 }
 
-impl Lifted {
+impl<'n> Lifted<'n> {
     fn new(kind: FloatKind) -> Self {
         Self {
             kind,
@@ -363,7 +382,13 @@ impl Lifted {
 
     /// Read one caption, and return its order when it prints something.
     /// `stated` is the type a `\captionof` names.
-    fn caption(&mut self, nodes: &[Node], stated: Option<&str>, macros: &Macros) -> Option<usize> {
+    fn caption(
+        &mut self,
+        nodes: &[Node],
+        stated: Option<&str>,
+        starred: bool,
+        macros: &Macros,
+    ) -> Option<usize> {
         // Notes of earlier text stay in front of the ones met here.
         let earlier = macros.notes.take();
         let mut inline = Inline::default();
@@ -371,17 +396,20 @@ impl Lifted {
         let notes = macros.notes.replace(earlier);
         let (text, spans) = inline.take();
         let label = label_in(nodes, macros);
+        let stated = stated.filter(|name| !name.is_empty());
+        let (kind, role) = match stated.map(|name| (name, stated_kind(name))) {
+            Some((_, Some(kind))) => (kind, None),
+            Some((name, None)) => (self.kind, Some(name.to_owned())),
+            None => (self.kind, None),
+        };
         if text.is_empty() {
             self.label = self.label.take().or(label);
+            if role.is_none() {
+                self.tokens.push(Token::Blank(kind));
+            }
             return None;
         }
         let order = self.captions.len();
-        let stated = stated.filter(|name| !name.is_empty());
-        let (kind, role) = match stated {
-            Some("figure") => (FloatKind::Figure, None),
-            Some("table") => (FloatKind::Table, None),
-            other => (self.kind, other.map(str::to_owned)),
-        };
         self.tokens.push(Token::Caption(order));
         self.captions.push(Caption {
             text,
@@ -391,8 +419,9 @@ impl Lifted {
             stated: stated.is_some(),
             role,
             label,
+            starred,
             order,
-            group: 0,
+            item: 0,
         });
         Some(order)
     }
@@ -410,35 +439,25 @@ impl Lifted {
         slot.get_or_insert(key);
         free
     }
-
-    fn items(&mut self, shows: Shows) {
-        for (what, kind) in [
-            (Shows::PICTURE, FloatKind::Figure),
-            (Shows::TABLE, FloatKind::Table),
-        ] {
-            if shows.has(what) {
-                self.tokens.push(Token::Item(kind));
-            }
-        }
-    }
 }
 
 /// Lift the captions and the label of a float out of `nodes`, its body. A
 /// part or a piece with a picture or a table of its own is left whole.
-fn lift(nodes: &[Node], macros: &Macros, lifted: &mut Lifted) {
+fn lift<'n>(nodes: &'n [Node], macros: &Macros, lifted: &mut Lifted<'n>) {
     for node in nodes {
         match node {
-            Node::Macro { name, args, .. }
-                if matches!(name.as_str(), "caption" | "captionof")
-                    && !macros.overrides(name)
-                    && !args.is_empty()
-                    && !macros.is_claimed(args) =>
+            Node::Macro {
+                name, args, shows, ..
+            } if matches!(name.as_str(), "caption" | "captionof")
+                && !macros.overrides(name)
+                && !args.is_empty()
+                && !macros.is_claimed(args) =>
             {
-                let stated = (name == "captionof" && args.len() > 1)
-                    .then(|| flatten_nodes(&args[0], macros));
+                let stated = stated_type(name, args, macros);
                 lifted.claim(args, macros);
                 if let Some(text) = args.last() {
-                    let order = lifted.caption(text, stated.as_deref(), macros);
+                    let order =
+                        lifted.caption(text, stated.as_deref(), shows.has(Shows::STARRED), macros);
                     lifted.steps.push((address(args), order));
                 }
             }
@@ -465,9 +484,26 @@ fn lift(nodes: &[Node], macros: &Macros, lifted: &mut Lifted) {
                 }
                 lift(body, macros, lifted);
             }
-            Node::Macro { shows, .. } | Node::Environment { shows, .. } => lifted.items(*shows),
+            Node::Macro { shows, .. } | Node::Environment { shows, .. } => {
+                if shows.has_item() {
+                    lifted.tokens.push(Token::Items(node));
+                }
+            }
             Node::Text(_) | Node::Tab | Node::Math { .. } => {}
         }
+    }
+}
+
+/// The type a `\captionof` names.
+pub(super) fn stated_type(name: &str, args: &[Vec<Node>], macros: &Macros) -> Option<String> {
+    (name == "captionof" && args.len() > 1).then(|| flatten_nodes(&args[0], macros))
+}
+
+/// The kind of figure or table a stated type is, such as `subfigure`.
+pub(super) fn stated_kind(stated: &str) -> Option<FloatKind> {
+    match float_env(stated.trim_end_matches('*'))? {
+        (kind, FloatScope::Whole | FloatScope::Part) => Some(kind),
+        (_, FloatScope::Box | FloatScope::Aligned) => None,
     }
 }
 

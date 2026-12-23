@@ -469,14 +469,13 @@ impl<'t> Parser<'t> {
             .cloned()
         {
             let raw_args = self.take_custom_args(spec.num_args, spec.opt_default.as_deref());
-            let shows = Shows::in_custom(&spec, &raw_args, self.custom_macros);
             return Some(Node::Macro {
                 name: base.to_owned(),
                 opt: None,
                 opt2: None,
                 args: Vec::new(),
                 raw_args,
-                shows,
+                shows: Shows::CUSTOM,
             });
         }
         if base == "ensuremath" {
@@ -502,7 +501,13 @@ impl<'t> Parser<'t> {
         if symbol(base).is_some() {
             self.skip_blanks();
         }
-        Some(self.parse_builtin_macro(base))
+        let mut node = self.parse_builtin_macro(base);
+        if matches!(name.as_str(), "caption*" | "captionof*")
+            && let Node::Macro { shows, .. } = &mut node
+        {
+            *shows = shows.with(Shows::STARRED);
+        }
+        Some(node)
     }
 
     fn parse_builtin_macro(&mut self, base: &str) -> Node {

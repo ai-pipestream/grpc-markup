@@ -739,6 +739,23 @@ fn latex_that_is_read_ahead_is_read_once() {
                 + &"\\ma{\\ma ".repeat(20_000),
             "macros that use each other",
         ),
+        (
+            format!(
+                "\\newcommand{{\\a}}{{{}{}}}\\begin{{figure}}\\a\\a\\end{{figure}}",
+                "\\begin{".repeat(60_000),
+                "}".repeat(60_000)
+            ),
+            "names in a definition",
+        ),
+        (
+            format!(
+                "\\newcommand{{\\i}}{{\\includegraphics{{x}}\\caption{{c}}}}{}{}{}",
+                "\\begin{figure}".repeat(60),
+                "\\i ".repeat(10_000),
+                "\\caption{d}\\end{figure}".repeat(60)
+            ),
+            "macros in nested floats",
+        ),
         (format!("{delimiter}{signs}"), "verb"),
         (
             format!(

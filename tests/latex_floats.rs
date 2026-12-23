@@ -694,3 +694,134 @@ async fn a_caption_nothing_takes_stands_where_it_is_written() {
     );
     assert_eq!(anchors(&listing), (vec!["p"], vec!["s", ""]));
 }
+
+/// Every picture as its source, its captions and its anchor.
+fn pictures_of(events: &[pb::ParseMarkupResponse]) -> Vec<String> {
+    images(events)
+        .iter()
+        .zip(captions(events).0)
+        .map(|(picture, captions)| {
+            let anchor = picture.anchor_id.as_deref().unwrap_or("");
+            format!("{} {} {anchor}", picture.src, captions.join("+"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_caption_goes_with_the_nearest_of_several_pictures_in_a_box() {
+    const TWO: &str = r"\newcommand{\two}[2]{\includegraphics{#1}\hfill\includegraphics{#2}}";
+    let row = |inner: &str| format!(r"\begin{{minipage}}{{9cm}}{inner}\end{{minipage}}");
+    let (a, b) = (r"\caption{A}\label{a}", r"\caption{B}\label{b}");
+    let pair = r"\includegraphics{a1}\includegraphics{a2}";
+    for (float, expected) in [
+        (
+            row(pair) + a + &row(r"\includegraphics{b}") + b,
+            vec!["a1  ", "a2 A a", "b B b"],
+        ),
+        (
+            format!(r"{TWO}\two{{a1}}{{a2}}{a}\two{{b1}}{{b2}}{b}"),
+            vec!["a1  ", "a2 A a", "b1  ", "b2 B b"],
+        ),
+        (
+            format!(r"{a}\includegraphics{{p}}\includegraphics{{q}}{b}\includegraphics{{r}}"),
+            vec!["p A a", "q  ", "r B b"],
+        ),
+        (
+            format!(r"\includegraphics{{p}}{a}\includegraphics{{q}}\includegraphics{{r}}{b}"),
+            vec!["p A a", "q  ", "r B b"],
+        ),
+        // As many captions as pictures, one of them a note.
+        (
+            format!(r"{pair}{a}\includegraphics{{c}}{b}\caption*{{Source: x}}"),
+            vec!["a1  ", "a2 A a", "c B b"],
+        ),
+        (
+            format!(r"\includegraphics{{p}}\caption{{}}\includegraphics{{q}}{b}"),
+            vec!["p  ", "q B b"],
+        ),
+        // A box with its own caption leaves the other pictures theirs.
+        (
+            row(&format!(r"\includegraphics{{p}}{a}")) + r"\includegraphics{q}" + b,
+            vec!["p A a", "q B b"],
+        ),
+    ] {
+        let events = body(&format!(r"\begin{{figure}}{float}\end{{figure}}")).await;
+        assert_eq!(pictures_of(&events), expected, "{float}");
+    }
+    let mixed = body(&format!(
+        r"\begin{{figure}}{}{a}{b}\end{{figure}}",
+        row(r"\begin{tabular}{l}x\end{tabular}\includegraphics{b}")
+    ))
+    .await;
+    assert_eq!(pictures_of(&mixed), ["b B b"]);
+    assert_eq!(tables_of(&mixed), [("A".to_owned(), "a".to_owned())]);
+    let notes = body(
+        r"\begin{table}\caption{T}\begin{tabular}{l}1\end{tabular}
+\begin{tabular}{l}2\end{tabular}\caption*{Notes}\end{table}",
+    )
+    .await;
+    assert_eq!(
+        tables_of(&notes),
+        [("T", ""), ("", "")].map(|(c, l)| (c.to_owned(), l.to_owned()))
+    );
+    assert_eq!(roles(&notes), [("table".to_owned(), "Notes".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_caption_a_macro_makes_belongs_to_the_float() {
+    let mixed = body(
+        r"\newcommand{\pic}[2]{\includegraphics{#1}\caption{#2}\label{#1}}
+\begin{figure}\pic{a}{A}\includegraphics{b}\caption{B}\label{b}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&mixed), ["a A a", "b B b"]);
+    let sources = body(
+        r"\newcommand{\source}[1]{\caption*{Source: #1}}
+\begin{figure}\caption{One}\includegraphics{a}\source{own}\end{figure}
+\begin{figure}\caption{Two}\includegraphics{b}\source{ours}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&sources), ["a One ", "b Two "]);
+    assert_eq!(
+        roles(&sources),
+        [
+            ("", "One"),
+            ("figure", "Source: own"),
+            ("", "Two"),
+            ("figure", "Source: ours")
+        ]
+        .map(|(role, text)| (role.to_owned(), text.to_owned()))
+    );
+    let parts = body(
+        r"\newcommand{\sub}[2]{\parbox{3cm}{\includegraphics{#1}\caption*{#2}}}
+\begin{figure}\sub{a}{Left}\sub{b}{Right}\caption{Whole}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&parts), ["a Left ", "b Right "]);
+    assert_eq!(
+        roles(&parts).last(),
+        Some(&("figure".to_owned(), "Whole".to_owned()))
+    );
+    // In a box it is a picture too, and what prints nothing is none.
+    let boxed = body(
+        r"\newcommand{\img}[1]{\includegraphics{#1}}\newcommand{\hide}[1]{}
+\begin{figure}\hide{\img{no}}\fbox{\img{a}}\caption{A}\fbox{\img{b}}\caption{B}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&boxed), ["a A ", "b B "]);
+    assert_eq!(paragraphs(&boxed), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_captionof_part_or_of_nothing_shown_names_what_it_states() {
+    let parts = body(
+        r"\begin{figure}\includegraphics{a}\captionof{subfigure}{A}\label{a}
+\includegraphics{b}\captionof{figure*}{B}\label{b}\end{figure}
+\begin{figure}\includegraphics{c}\caption{C}\end{figure}",
+    )
+    .await;
+    assert_eq!(pictures_of(&parts), ["a A a", "b B b", "c C "]);
+    let bare = body(r"\includegraphics{a}\captionof{listing}{Code}").await;
+    assert_eq!(pictures_of(&bare), ["a  "]);
+    assert_eq!(roles(&bare), [("listing".to_owned(), "Code".to_owned())]);
+}
