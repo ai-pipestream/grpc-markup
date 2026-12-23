@@ -23,7 +23,8 @@
 //! Alternative text follows the SVG accessibility mapping: `aria-label`
 //! first, then the element's own `<title>` child, then its `<desc>`; a
 //! `<desc>` not consumed as the name rides as the picture's `title`. An
-//! `<image>` with no text of its own borrows the enclosing `<svg>`'s.
+//! `<image>` with no text of its own borrows the enclosing `<svg>`'s, up to
+//! 64 KiB of copies in all.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;

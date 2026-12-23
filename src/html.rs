@@ -80,7 +80,7 @@ mod cell;
 mod hidden;
 mod table;
 
-use cell::cell_runs;
+use cell::{Text, cell_runs};
 use hidden::drop_hidden;
 use table::{column_specs, table_rows};
 
@@ -128,6 +128,46 @@ const SKIPPED: &[&str] = &[
 /// one with text says so rather than returning a quietly thinner Document.
 const SKIPPED_WITH_CONTENT: &[&str] = &[
     "noscript", "textarea", "option", "button", "datalist", "video", "audio", "canvas", "iframe",
+];
+
+/// Elements that place a picture or nothing. The text inside one stands for
+/// the picture, and is not on the page beside it.
+const EMBEDDED: &[&str] = &["svg", "object", "embed"];
+
+/// Elements with a mapping of their own in the walk, besides [`INLINE`] and
+/// [`CONTAINERS`].
+const MAPPED: &[&str] = &[
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "p",
+    "address",
+    "summary",
+    "details",
+    "blockquote",
+    "pre",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "table",
+    "caption",
+    "colgroup",
+    "col",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "img",
+    "br",
+    "figcaption",
 ];
 
 /// Inline elements whose text flows into the enclosing block unchanged.
@@ -963,7 +1003,7 @@ impl<'d> Walk<'_, '_, 'd> {
     /// the picture right before it.
     fn caption(&mut self, element: &ElementRef<'d>, role: &str) -> Result<(), ParseError> {
         let mut inline = Inline::default();
-        cell_runs(element, &mut inline, false);
+        cell_runs(element, &mut inline, Text::Caption);
         let hyperlink = inline.hyperlink();
         let (text, spans) = inline.take();
         // A caption that is one link carries it as the block's own; a
@@ -982,12 +1022,19 @@ impl<'d> Walk<'_, '_, 'd> {
         self.pictures_in(element)
     }
 
-    /// The pictures inside a caption, each with its alternative text.
+    /// The pictures inside a caption, each with its alternative text, and a
+    /// warning for each element in it that has no mapping.
     fn pictures_in(&mut self, element: &ElementRef<'d>) -> Result<(), ParseError> {
         for child in element.child_elements() {
             let name = child.value().name();
             if SKIPPED.contains(&name) {
                 continue;
+            }
+            if ![INLINE, CONTAINERS, EMBEDDED, MAPPED]
+                .iter()
+                .any(|names| names.contains(&name))
+            {
+                self.emitter.warn(pb::WarningCode::UnmappedConstruct, name);
             }
             let href = link_mark(&child).filter(|_| name == "a");
             if href.is_some() && lone_image(&child).is_some() {
@@ -996,7 +1043,7 @@ impl<'d> Walk<'_, '_, 'd> {
                 self.image(&child)?;
             } else {
                 let pictures = own_pictures(&child);
-                if pictures.is_empty() && name != "svg" {
+                if pictures.is_empty() && !EMBEDDED.contains(&name) {
                     self.pictures_in(&child)?;
                 }
                 self.pictures(pictures)?;
@@ -1068,7 +1115,9 @@ fn is_caption(element: &ElementRef<'_>) -> bool {
     while let Some(node) = stack.pop() {
         match node.value() {
             Node::Text(text) if !text.trim().is_empty() => return true,
-            Node::Element(element) if !SKIPPED.contains(&element.name()) => {
+            Node::Element(element)
+                if !SKIPPED.contains(&element.name()) && !EMBEDDED.contains(&element.name()) =>
+            {
                 stack.extend(node.children());
             }
             _ => {}

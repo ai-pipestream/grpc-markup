@@ -5,7 +5,8 @@
 mod common;
 
 use common::{
-    blocks_labelled, client, document, images, options, parse_ok, spanned, table_rows, texts,
+    blocks_labelled, client, document, images, options, parse_ok, spanned, status, table_rows,
+    texts,
 };
 use grpc_markup::document::v1 as doc;
 use grpc_markup::document_fold::integrity_errors;
@@ -370,4 +371,46 @@ async fn the_label_of_a_drawing_is_not_copied_without_end() {
     assert_eq!(images[1000].alt, "own");
     let copied: usize = images.iter().map(|image| image.alt.len()).sum();
     assert!(copied < 100_000, "{copied} bytes of labels");
+}
+
+#[tokio::test]
+async fn the_text_inside_a_drawing_or_an_object_is_no_caption() {
+    let client = client().await;
+    let icon = r#"<svg width="16" height="16"><desc>made by a tool</desc><path d="M0"/></svg>"#;
+    let label = r#"<svg aria-hidden="true" viewBox="0 0 9 9"><text>ICON</text></svg>"#;
+    let film = r#"<object data="v.swf">Install the plugin</object>"#;
+    let drawing = r#"<svg width="99" height="99"><desc>Plot</desc><path d="M0"/></svg>"#;
+    for (caption, expected) in [
+        (format!("{icon} Caption"), vec![vec!["Caption"]]),
+        (icon.to_owned(), vec![vec!["ALT"]]),
+        (format!("Fig {label} A"), vec![vec!["Fig A"]]),
+        (format!("Film: {film} credits"), vec![vec!["Film: credits"]]),
+        (format!("Fig {drawing} B"), vec![vec!["Fig B"], vec![]]),
+    ] {
+        let figure = format!(
+            r#"<figure><img src="a.png" alt="ALT"><figcaption>{caption}</figcaption></figure>"#
+        );
+        for html in [
+            figure.clone(),
+            format!("<table><tr><td>{figure}</td></tr></table>"),
+        ] {
+            let events = parse_ok(&client, &html, with_document()).await;
+            let document = document(&events).expect("the fold was requested");
+            assert_eq!(picture_captions(document), expected, "{html}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_element_without_a_mapping_in_a_caption_is_reported() {
+    let client = client().await;
+    let html = r#"<figure><img src="a.png"><figcaption><p><b>A</b> <font>x</font></p><hr></figcaption></figure>"#;
+    let events = parse_ok(&client, html, options(pb::MarkupFormat::Html)).await;
+    let mut warned: Vec<&str> = status(&events)
+        .warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .collect();
+    warned.sort_unstable();
+    assert_eq!(warned, ["font", "hr"]);
 }

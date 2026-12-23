@@ -8,8 +8,8 @@ use scraper::node::Node;
 
 use super::table::cell_table;
 use super::{
-    CONTAINERS, FIGURE, SKIPPED, alt_caption, anchor_of, child_element, figcaptions, first_href,
-    inline_mark, is_caption, language_class, link_mark, own_pictures,
+    CONTAINERS, EMBEDDED, FIGURE, SKIPPED, alt_caption, anchor_of, child_element, figcaptions,
+    first_href, inline_mark, is_caption, language_class, link_mark, own_pictures,
 };
 use crate::parse::Image;
 use crate::proto::v1 as pb;
@@ -186,7 +186,7 @@ impl<'d> CellBlocks<'_, 'd> {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush();
                 let mut inline = Inline::default();
-                cell_runs(child, &mut inline, false);
+                cell_runs(child, &mut inline, Text::Prose);
                 let (text, spans) = inline.take();
                 if !text.is_empty() {
                     let mut block =
@@ -239,7 +239,7 @@ impl<'d> CellBlocks<'_, 'd> {
         }
         if name == "svg" {
             // No picture: whatever text it holds, and no search inside.
-            cell_run_element(element, &mut self.inline, false);
+            cell_run_element(element, &mut self.inline, Text::Prose);
             return;
         }
         let link = (name == "a").then(|| link_mark(element)).flatten();
@@ -295,7 +295,7 @@ impl<'d> CellBlocks<'_, 'd> {
     /// One `figcaption` as a caption block.
     fn caption(&mut self, element: &ElementRef<'d>, role: &str) {
         let mut inline = Inline::default();
-        cell_runs(element, &mut inline, false);
+        cell_runs(element, &mut inline, Text::Caption);
         let hyperlink = inline.hyperlink().or_else(|| first_href(element));
         let (text, spans) = inline.take();
         let mut block = cell_text_block(pb::BlockLabel::Caption, text, spans, self.source);
@@ -450,7 +450,7 @@ impl<'d> CellBlocks<'_, 'd> {
     fn pre(&mut self, pre: &ElementRef<'d>) {
         let mut inline = Inline::default();
         inline.open(Mark::style(pb::SpanStyle::Code));
-        cell_runs(pre, &mut inline, true);
+        cell_runs(pre, &mut inline, Text::Verbatim);
         inline.close();
         let (text, spans) = inline.take();
         if text.trim().is_empty() {
@@ -506,22 +506,31 @@ fn cell_image_block(image: Image, source: &pb::CollectorSource) -> pb::CellBlock
     }
 }
 
-/// Walk an inline subtree into a cell block's flattener: the same marks
-/// the flat walk records, with `verbatim` keeping the author's spacing
-/// inside `pre`.
-pub(super) fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, verbatim: bool) {
+/// What the text of an element is read as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Text {
+    Prose,
+    /// The author's spacing is kept, as inside `pre`.
+    Verbatim,
+    /// Text inside a drawing or an object is no part of it.
+    Caption,
+}
+
+/// Walk an inline subtree into a cell block's flattener, with the same marks
+/// the flat walk records.
+pub(super) fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
     for node in element.children() {
         match node.value() {
-            Node::Text(text) => {
-                if verbatim {
-                    inline.push_verbatim(text);
+            Node::Text(run) => {
+                if text == Text::Verbatim {
+                    inline.push_verbatim(run);
                 } else {
-                    inline.push(text);
+                    inline.push(run);
                 }
             }
             Node::Element(_) => {
                 let child = ElementRef::wrap(node).expect("an element node wraps");
-                cell_run_element(&child, inline, verbatim);
+                cell_run_element(&child, inline, text);
             }
             _ => {}
         }
@@ -530,9 +539,12 @@ pub(super) fn cell_runs(element: &ElementRef<'_>, inline: &mut Inline, verbatim:
 
 /// One element's contribution to a cell block's runs: its own mark over
 /// the run it covers, or its text flattened in with word boundaries.
-fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, verbatim: bool) {
+fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, text: Text) {
     let name = element.value().name().to_ascii_lowercase();
     if SKIPPED.contains(&name.as_str()) {
+        return;
+    }
+    if text == Text::Caption && EMBEDDED.contains(&name.as_str()) {
         return;
     }
     if name == "br" {
@@ -546,12 +558,12 @@ fn cell_run_element(element: &ElementRef<'_>, inline: &mut Inline, verbatim: boo
         (false, Some(mark)) => inline.open(mark),
         (_, None) => {
             inline.space();
-            cell_runs(element, inline, verbatim);
+            cell_runs(element, inline, text);
             inline.space();
             return;
         }
     }
-    cell_runs(element, inline, verbatim);
+    cell_runs(element, inline, text);
     if link.is_some() {
         inline.close_link();
     } else {
