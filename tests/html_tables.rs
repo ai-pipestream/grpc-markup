@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{client, document, options, parse_ok, table_rows};
+use common::{client, document, options, parse_ok, table_rows, table_starts};
 use grpc_markup::document_fold::integrity_errors;
 use grpc_markup::proto::v1 as pb;
 
@@ -187,4 +187,109 @@ async fn the_first_thead_starts_the_table_wherever_it_is_written() {
         [["h1"], ["b1"], ["f2"], ["h2"], ["b2"], ["f1"]],
         "a second one is a group like any other"
     );
+}
+
+/// Issue #6334 / #6333: HTML allows the end tags of `thead`, `tbody`,
+/// `tfoot` and `colgroup` to be omitted. The next group must stay a
+/// sibling, not nest inside the last cell of the previous one.
+#[tokio::test]
+async fn issue_6334_omitted_table_group_end_tags_keep_every_row() {
+    let omitted = "<table><thead><tr><th>Color<th>Hex<tbody><tr><td>White<td>#fff<tr><td>Blue<td>#00f</table>";
+    let explicit = "<table><thead><tr><th>Color</th><th>Hex</th></tr></thead>\
+                    <tbody><tr><td>White</td><td>#fff</td></tr><tr><td>Blue</td><td>#00f</td></tr></tbody></table>";
+    let expected = [["Color", "Hex"], ["White", "#fff"], ["Blue", "#00f"]];
+    assert_eq!(grid(omitted).await, expected);
+    assert_eq!(grid(explicit).await, expected);
+
+    let client = client().await;
+    let events = parse_ok(&client, omitted, with_document()).await;
+    let streamed = table_rows(&events);
+    assert_eq!(streamed.len(), 3);
+    assert!(streamed[0].is_header, "thead cells stay header cells");
+    assert!(!streamed[1].is_header);
+    assert!(!streamed[2].is_header);
+    assert!(streamed[0].cells.iter().all(|cell| cell.is_header));
+    assert!(streamed[1].cells.iter().all(|cell| !cell.is_header));
+
+    for (html, expected) in [
+        (
+            "<table><thead><tr><th>Heading<tbody><tr><td>Body</table>",
+            vec![vec!["Heading"], vec!["Body"]],
+        ),
+        (
+            "<table><THEAD><tr><th>Heading<TBODY><tr><td>Body</table>",
+            vec![vec!["Heading"], vec!["Body"]],
+        ),
+        (
+            "<table><tbody><tr><td>Body<tbody><tr><td>Body</table>",
+            vec![vec!["Body"], vec!["Body"]],
+        ),
+        (
+            "<table><tbody><tr><td>Body<tfoot><tr><td>Total</table>",
+            vec![vec!["Body"], vec!["Total"]],
+        ),
+        (
+            "<table><thead><tr><th>H<tbody><tr><td>B<tfoot><tr><td>F</table>",
+            vec![vec!["H"], vec!["B"], vec!["F"]],
+        ),
+    ] {
+        assert_eq!(grid(html).await, expected, "{html}");
+    }
+
+    for html in [
+        "<table><colgroup><col><tr><td>A</table>",
+        "<table><colgroup><col><thead><tr><th>A</table>",
+        "<table><colgroup><col><tbody><tr><td>A</table>",
+        "<table><colgroup><col><tfoot><tr><td>A</table>",
+        "<table><colgroup><col><colgroup><col></colgroup><tr><td>A</table>",
+    ] {
+        assert_eq!(grid(html).await, [["A"]], "{html}");
+    }
+
+    let nested = "<table><tbody><tr><td>Outer\
+                  <table><thead><tr><th>Inner<tbody><tr><td>Value</table>\
+                  <tr><td>Tail</table>";
+    let events = parse_ok(&client, nested, with_document()).await;
+    let folded = document(&events).expect("the fold was requested");
+    assert_eq!(integrity_errors(folded), Vec::<String>::new());
+    let grids: Vec<Vec<Vec<String>>> = folded
+        .tables
+        .iter()
+        .map(|table| {
+            table
+                .data
+                .as_ref()
+                .unwrap()
+                .grid
+                .iter()
+                .map(|row| row.cells.iter().map(|cell| cell.text.clone()).collect())
+                .collect()
+        })
+        .collect();
+    assert!(
+        grids.iter().any(|grid| grid == &[["Inner"], ["Value"]]),
+        "the nested table keeps its own groups: {grids:?}"
+    );
+    assert!(
+        grids.iter().any(|grid| grid
+            .iter()
+            .any(|row| row.iter().any(|cell| cell.contains("Tail")))),
+        "the outer table keeps the row after the nested table: {grids:?}"
+    );
+
+    let geometry = "<table><colgroup><col align=\"left\"><col align=\"right\" width=\"40%\">\
+                    <thead><tr><th>H1<th>H2<tbody><tr><td>a<td>b</table>";
+    let events = parse_ok(&client, geometry, with_document()).await;
+    assert_eq!(grid(geometry).await, [["H1", "H2"], ["a", "b"]]);
+    let start = table_starts(&events)[0];
+    assert_eq!(
+        start
+            .columns
+            .iter()
+            .map(|column| column.align)
+            .collect::<Vec<_>>(),
+        vec![pb::Alignment::Left as i32, pb::Alignment::Right as i32],
+        "an omitted colgroup end tag still yields column geometry"
+    );
+    assert_eq!(start.columns[1].width.as_deref(), Some("40%"));
 }

@@ -8,6 +8,7 @@ use crate::spans::{Inline, Mark};
 
 use super::macros::{Flattened, Macros, scan_balanced_brace, scan_balanced_bracket};
 use super::parser::{CODE_WITH_COMMANDS, Node, Parser};
+use super::siunitx::{quantity_args, quantity_text};
 use super::vocab::{
     ASSIGNED, BARE_IGNORED, ESCAPED, INVISIBLE, LITERAL_ARGS, LONGTABLE_MARKS, SPACES, SUB_FLOATS,
     TABULAR_ENVS, VERBATIM_ENVS, accent_named, accented, box_spec, citation_kind,
@@ -282,6 +283,12 @@ pub(super) fn flatten_macro(
             }
         }
         "label" => {}
+        _ if quantity_args(name).is_some() => {
+            let text = quantity_text(name, opt, args, macros, depth);
+            if !text.is_empty() {
+                out.push(&text);
+            }
+        }
         _ if BARE_IGNORED.contains(&name)
             || ignored_spec(name).is_some()
             || ASSIGNED.contains(&name) => {}
