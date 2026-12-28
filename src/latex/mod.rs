@@ -79,8 +79,9 @@
 //! Accent macros (`\"o`, `\c{c}`) become the accented letter, composed
 //! to one code point where Unicode has one, and the symbol macros of the
 //! LaTeX kernel (`\ss`, `\o`, `\S`, `\ldots`) become their characters.
-//! A macro the reader has no mapping for keeps its argument text, loses
-//! its command, and is named in one aggregated
+//! `siunitx` quantities keep their numbers and units: `\SI{5}{\milli\gram}`
+//! is `5 mg`. A macro the reader has no mapping for keeps its argument
+//! text, loses its command, and is named in one aggregated
 //! `WARNING_CODE_UNMAPPED_CONSTRUCT` per macro name.
 
 use std::collections::{HashMap, HashSet};
@@ -93,6 +94,7 @@ mod float;
 mod macros;
 mod parser;
 mod shows;
+mod siunitx;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -105,6 +107,7 @@ use macros::{
     inline_delimiters,
 };
 use parser::{Node, Parser};
+use siunitx::declared_units;
 use table::collect_column_types;
 use vocab::front_matter_role;
 use walk::{Ctx, Walk};
@@ -157,6 +160,7 @@ pub fn fold(text: &str, emitter: &mut Emitter<'_>) -> Result<(), ParseError> {
     let mut macros = Macros::with_opaque(definitions, opaque, input_len);
     macros.theorems = collect_theorems(text);
     macros.columns = collect_column_types(text);
+    macros.declared_units = declared_units(text);
 
     // Preamble metadata surfaces even though the preamble is skipped.
     let mut title = None;

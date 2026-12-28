@@ -11,6 +11,7 @@ use crate::parse::{Cancel, ParseError};
 
 use super::macros::CustomMacro;
 use super::shows::Shows;
+use super::siunitx::quantity_args;
 use super::vocab::{
     ASSIGNED, BOX_SPECS, CITATIONS, HEADINGS, IGNORED_SPECS, LITERAL_ARGS, MATH_ENVS, SUB_FLOATS,
     TAB_STOPS, TABULAR_ENVS, VERBATIM_ENVS, accent_named, front_matter_role, is_picture,
@@ -105,6 +106,10 @@ pub(super) enum Sig {
     Boxed(&'static str),
     /// A TeX parameter or primitive with an unbraced value.
     Assigned,
+    /// A siunitx quantity: an optional `[..]` only when a brace group
+    /// follows, then up to `n` brace groups. With no brace group the call
+    /// takes nothing, so `\SI [12]` keeps its brackets.
+    Siunitx(usize),
 }
 
 /// The macros the long lists of the vocabulary name, by name: every macro of
@@ -129,6 +134,9 @@ static LISTED: LazyLock<HashMap<&str, Sig>> = LazyLock::new(|| {
 pub(super) fn signature(name: &str) -> Sig {
     if let Some(listed) = LISTED.get(name) {
         return *listed;
+    }
+    if let Some(count) = quantity_args(name) {
+        return Sig::Siunitx(count);
     }
     match name {
         "hline" => return Sig::None,
@@ -693,6 +701,17 @@ impl<'t> Parser<'t> {
             Sig::Assigned => {
                 self.skip_assigned_value();
                 (None, None, Vec::new())
+            }
+            Sig::Siunitx(count) => {
+                let saved = self.at;
+                let opt = self.take_opt();
+                let args = self.take_braced_nodes(count);
+                if args.is_empty() {
+                    self.at = saved;
+                    (None, None, Vec::new())
+                } else {
+                    (opt, None, args)
+                }
             }
         };
         Node::Macro {

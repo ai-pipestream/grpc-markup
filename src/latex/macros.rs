@@ -638,6 +638,8 @@ pub(super) struct Macros {
     /// Set while a name is flattened, in which dashes and quotes are the
     /// characters themselves.
     pub(super) literal: Cell<bool>,
+    /// Units the document declared with `\DeclareSIUnit`.
+    pub(super) declared_units: HashMap<String, String>,
 }
 
 /// A block the flattener met inside text and could not place inline.
@@ -703,6 +705,7 @@ impl Macros {
             notes: RefCell::default(),
             claims: RefCell::default(),
             literal: Cell::new(false),
+            declared_units: HashMap::new(),
         }
     }
 
